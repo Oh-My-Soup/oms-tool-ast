@@ -25,7 +25,10 @@ use crate::{
     error::AstError,
     glob_filter::GlobFilterSet,
     language::{Language, SUPPORTED_LANGUAGES_LIST},
-    matcher::{AstMatch, find_in_source},
+    matcher::{
+        AstMatch, MAX_MATERIALIZED_MATCH_BYTES, MatchMaterialization,
+        find_in_source_with_materialization, truncate_utf8_with_ellipsis,
+    },
     pattern::{CompiledPattern, MAX_PATTERN_BYTES},
     resolve_root_handle,
     workspace::{
@@ -381,14 +384,18 @@ impl Tool for AstGrepTool {
                 filter_set: &filter_set,
                 include_hidden,
                 respect_gitignore,
+                require_write: false,
                 epochs,
                 confined_root: self.confined_roots.get(&root_handle),
             },
         )
         .await?;
 
+        let page_end_target = skip.saturating_add(limit);
         let mut warnings = discovery.warnings;
-        let mut collected: Vec<FileHit> = Vec::new();
+        let mut page_hits: Vec<FileHit> = Vec::new();
+        let mut page_hits_bytes: usize = 0;
+        let mut total_matches: usize = 0;
         let mut files_searched: usize = 0;
         let mut matched_files: BTreeSet<String> = BTreeSet::new();
         let mut backend_truncated = discovery.truncated;
@@ -399,7 +406,7 @@ impl Tool for AstGrepTool {
                     "ast_grep cancelled during search".to_owned(),
                 ));
             }
-            if collected.len() >= MAX_COLLECTED_MATCHES {
+            if total_matches >= MAX_COLLECTED_MATCHES {
                 backend_truncated = true;
                 break;
             }
@@ -420,6 +427,7 @@ impl Tool for AstGrepTool {
             };
 
             let text = match read_source_via_broker(
+                &invocation.granted_capabilities,
                 &ctx,
                 &root_handle,
                 &candidate.relative_path,
@@ -438,12 +446,23 @@ impl Tool for AstGrepTool {
             };
 
             files_searched = files_searched.saturating_add(1);
-            let remaining_budget = MAX_COLLECTED_MATCHES.saturating_sub(collected.len());
+            let remaining_budget = MAX_COLLECTED_MATCHES.saturating_sub(total_matches);
             let file_budget = per_file_cap.min(remaining_budget);
 
-            let report = match find_in_source(&text, candidate.language, pattern, file_budget) {
+            let report = match find_in_source_with_materialization(
+                &text,
+                candidate.language,
+                pattern,
+                file_budget,
+                MatchMaterialization::Truncated {
+                    max_text_bytes: MAX_MATCH_TEXT_BYTES,
+                    max_captures_total_bytes: MAX_MATCH_CAPTURES_TOTAL_BYTES,
+                    max_total_bytes: MAX_MATERIALIZED_MATCH_BYTES,
+                },
+            ) {
                 Ok(report) => report,
                 Err(AstError::LimitExceeded { reason }) => {
+                    backend_truncated = true;
                     if warnings.len() < MAX_REPORTED_WARNINGS {
                         warnings.push(format!("{}: {reason}", candidate.relative_path.as_str()));
                     }
@@ -465,31 +484,44 @@ impl Tool for AstGrepTool {
                 matched_files.insert(candidate.relative_path.as_str().to_owned());
             }
             for matched in report.matches {
-                collected.push(FileHit {
-                    path: candidate.relative_path.as_str().to_owned(),
-                    language: candidate.language,
-                    matched,
-                });
+                let match_idx = total_matches;
+                total_matches = total_matches.saturating_add(1);
+                if match_idx >= skip
+                    && match_idx < page_end_target
+                    && page_hits_bytes <= MAX_AST_GREP_OUTPUT_BYTES
+                {
+                    let captures_bytes: usize = matched
+                        .captures
+                        .iter()
+                        .map(|(name, val)| name.as_str().len().saturating_add(val.len()))
+                        .sum();
+                    let payload_bytes = candidate
+                        .relative_path
+                        .as_str()
+                        .len()
+                        .saturating_add(matched.text.len())
+                        .saturating_add(captures_bytes);
+                    page_hits_bytes = page_hits_bytes.saturating_add(payload_bytes);
+                    page_hits.push(FileHit {
+                        path: candidate.relative_path.as_str().to_owned(),
+                        language: candidate.language,
+                        matched,
+                    });
+                }
             }
         }
 
-        let total_matches = collected.len();
-        let page_end = skip.saturating_add(limit).min(total_matches);
-        let page_slice = if skip < total_matches {
-            collected.get(skip..page_end).unwrap_or_default()
-        } else {
-            &[]
-        };
+        let page_end = page_end_target.min(total_matches);
         let has_more = page_end < total_matches || backend_truncated;
 
         ctx.progress
             .emit(
                 format!(
                     "matched {} hit(s) across {} file(s)",
-                    page_slice.len(),
+                    page_hits.len(),
                     matched_files.len()
                 ),
-                Some(page_slice.len() as u64),
+                Some(page_hits.len() as u64),
                 None,
             )
             .await?;
@@ -497,10 +529,10 @@ impl Tool for AstGrepTool {
         let bounded_warnings: Vec<String> = warnings
             .iter()
             .take(MAX_REPORTED_WARNINGS)
-            .map(|warn| truncate_utf8(warn, MAX_WARNING_BYTES))
+            .map(|warn| truncate_utf8_with_ellipsis(warn, MAX_WARNING_BYTES))
             .collect();
         let (rendered_text, matches_json, output_capped) =
-            render_grep_output(page_slice, skip, has_more, &bounded_warnings, total_matches);
+            render_grep_output(&page_hits, skip, has_more, &bounded_warnings, total_matches);
         let limit_reached = has_more || output_capped;
 
         let mut details_json = json!({
@@ -614,7 +646,7 @@ fn render_grep_output(
     let mut output_capped = false;
 
     for hit in hits {
-        let snippet = truncate_utf8(&hit.matched.text, MAX_MATCH_TEXT_BYTES);
+        let snippet = truncate_utf8_with_ellipsis(&hit.matched.text, MAX_MATCH_TEXT_BYTES);
         let captures_obj = bounded_captures(&hit.matched.captures);
 
         let mut block = String::new();
@@ -695,23 +727,11 @@ fn bounded_captures(
     let mut out = BTreeMap::new();
     for (name, val) in captures {
         let per_cap = MAX_MATCH_TEXT_BYTES.min(remaining);
-        let bounded = truncate_utf8(val, per_cap);
+        let bounded = truncate_utf8_with_ellipsis(val, per_cap);
         remaining = remaining.saturating_sub(bounded.len());
         out.insert(name.as_str().to_owned(), bounded);
     }
     out
-}
-
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    let prefix = text.get(..end).unwrap_or_default();
-    format!("{prefix}…")
 }
 
 fn push_fmt(out: &mut String, args: fmt::Arguments<'_>) {

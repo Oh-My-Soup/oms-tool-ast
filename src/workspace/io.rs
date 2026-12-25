@@ -1,10 +1,12 @@
 //! Brokered bounded file reading and two-phase transactional multi-file commits with
 //! optimistic conflict detection and reverse-order rollback (`R13`, `B3`, `CS-37`).
 
-use oms_contracts::{RelativeResourcePath, ResourceHandleId};
+use oms_contracts::{CapabilitySpec, RelativeResourcePath, ResourceHandleId};
 use oms_sdk::{HostFsReadRequest, HostFsWriteRequest, SdkError, ToolExecutionContext};
 
-use super::{FencingEpochs, MAX_AST_FILE_BYTES};
+use super::{
+    FencingEpochs, MAX_AST_FILE_BYTES, authorize_fs_write, grant_effective_max_read_bytes,
+};
 
 /// Per-chunk read cap issued to [`oms_sdk::HostCapProxy::fs_read`].
 const BROKER_READ_CHUNK_BYTES: u32 = 512 * 1024;
@@ -24,8 +26,9 @@ pub(crate) enum BrokerTextRead {
 }
 
 /// Read a single regular file strictly through [`oms_sdk::HostCapProxy::fs_read`] up to
-/// [`MAX_AST_FILE_BYTES`] (`R13`, `CS-37`).
+/// [`MAX_AST_FILE_BYTES`] while enforcing `granted_capabilities` (`R13`, `B3`, `CS-37`).
 pub(crate) async fn read_source_via_broker(
+    granted_capabilities: &[CapabilitySpec],
     ctx: &ToolExecutionContext,
     root_handle: &ResourceHandleId,
     relative_path: &RelativeResourcePath,
@@ -33,6 +36,7 @@ pub(crate) async fn read_source_via_broker(
     strict_missing: bool,
 ) -> Result<BrokerTextRead, SdkError> {
     let raw_bytes = match read_bytes_via_broker(
+        granted_capabilities,
         ctx,
         root_handle,
         relative_path,
@@ -67,6 +71,7 @@ enum BrokerBytesRead {
 }
 
 async fn read_bytes_via_broker(
+    granted_capabilities: &[CapabilitySpec],
     ctx: &ToolExecutionContext,
     root_handle: &ResourceHandleId,
     relative_path: &RelativeResourcePath,
@@ -74,6 +79,24 @@ async fn read_bytes_via_broker(
     epochs: FencingEpochs,
     strict_missing: bool,
 ) -> Result<BrokerBytesRead, SdkError> {
+    let grant_cap =
+        match grant_effective_max_read_bytes(granted_capabilities, root_handle, relative_path) {
+            Ok(cap) => cap,
+            Err(err) => {
+                if strict_missing {
+                    return Err(err);
+                }
+                return Ok(BrokerBytesRead::Skipped(format!(
+                    "{}: skipped file denied by granted capabilities",
+                    relative_path.as_str()
+                )));
+            }
+        };
+    let (effective_max_bytes, capped_by_grant) = match grant_cap {
+        Some(limit) if limit <= max_bytes => (limit, true),
+        _ => (max_bytes, false),
+    };
+
     let mut buffer = Vec::new();
     let mut reached_eof = false;
 
@@ -81,13 +104,22 @@ async fn read_bytes_via_broker(
         if ctx.cancel.is_cancelled() {
             return Err(SdkError::Cancelled("AST file read cancelled".to_owned()));
         }
-        let remaining = max_bytes.saturating_sub(buffer.len());
-        let chunk_cap = u32::try_from(
+        let remaining = effective_max_bytes.saturating_sub(buffer.len());
+        if remaining == 0 {
+            return handle_read_byte_limit_exceeded(
+                relative_path,
+                effective_max_bytes,
+                capped_by_grant,
+                strict_missing,
+            );
+        }
+        let chunk_want = if capped_by_grant {
             remaining
-                .saturating_add(1)
-                .min(BROKER_READ_CHUNK_BYTES as usize),
-        )
-        .unwrap_or(BROKER_READ_CHUNK_BYTES);
+        } else {
+            remaining.saturating_add(1)
+        };
+        let chunk_cap = u32::try_from(chunk_want.min(BROKER_READ_CHUNK_BYTES as usize))
+            .unwrap_or(BROKER_READ_CHUNK_BYTES);
 
         let resp = match ctx
             .host_caps
@@ -121,13 +153,16 @@ async fn read_bytes_via_broker(
         let chunk_empty = resp.content.is_empty();
         buffer.extend_from_slice(&resp.content);
 
-        if usize::try_from(resp.total_size).map_or(true, |total| total > max_bytes)
-            || buffer.len() > max_bytes
+        if usize::try_from(resp.total_size).map_or(true, |total| total > effective_max_bytes)
+            || buffer.len() > effective_max_bytes
+            || (capped_by_grant && !resp.eof && buffer.len() >= effective_max_bytes)
         {
-            return Ok(BrokerBytesRead::Skipped(format!(
-                "{}: exceeds maximum AST file size of {max_bytes} bytes",
-                relative_path.as_str()
-            )));
+            return handle_read_byte_limit_exceeded(
+                relative_path,
+                effective_max_bytes,
+                capped_by_grant,
+                strict_missing,
+            );
         }
 
         if resp.eof {
@@ -146,6 +181,24 @@ async fn read_bytes_via_broker(
         )));
     }
     Ok(BrokerBytesRead::Bytes(buffer))
+}
+
+fn handle_read_byte_limit_exceeded(
+    relative_path: &RelativeResourcePath,
+    limit: usize,
+    capped_by_grant: bool,
+    strict_missing: bool,
+) -> Result<BrokerBytesRead, SdkError> {
+    if capped_by_grant && strict_missing {
+        return Err(SdkError::CapabilityDenied(format!(
+            "AST file read on `{}` exceeded granted max_read_bytes of {limit}",
+            relative_path.as_str()
+        )));
+    }
+    Ok(BrokerBytesRead::Skipped(format!(
+        "{}: exceeds maximum AST file size of {limit} bytes",
+        relative_path.as_str()
+    )))
 }
 
 /// Staged file write prepared in Phase 1 before mutating disk.
@@ -182,6 +235,7 @@ pub(crate) enum CommitError {
 /// cancellation, or write failure, immediately rolls back every previously written file in
 /// reverse order to its exact [`StagedFileWrite::original_bytes`].
 pub(crate) async fn commit_staged_writes(
+    granted_capabilities: &[CapabilitySpec],
     ctx: &ToolExecutionContext,
     root_handle: &ResourceHandleId,
     epochs: FencingEpochs,
@@ -198,8 +252,26 @@ pub(crate) async fn commit_staged_writes(
             ))));
         }
 
+        if !granted_capabilities.is_empty()
+            && !authorize_fs_write(
+                granted_capabilities,
+                root_handle,
+                &file.path,
+                file.new_bytes.len() as u64,
+            )
+        {
+            let rollback_errors = roll_back_written(ctx, root_handle, epochs, &written).await;
+            let suffix = format_rollback_suffix(written.len(), &rollback_errors);
+            return Err(CommitError::Security(SdkError::CapabilityDenied(format!(
+                "AST file write of {} bytes to `{}` under root `{root_handle}` denied by granted capabilities{suffix}",
+                file.new_bytes.len(),
+                file.path.as_str()
+            ))));
+        }
+
         // Optimistic concurrency check: re-read right before writing to detect conflicts.
         let current_bytes = match read_bytes_via_broker(
+            granted_capabilities,
             ctx,
             root_handle,
             &file.path,

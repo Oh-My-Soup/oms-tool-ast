@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::AstError,
     language::Language,
-    line_index::{ByteSpan, SourceSpan},
-    matcher::{MAX_MATCH_STEPS_PER_FILE, find_in_source},
+    line_index::{ByteSpan, LineIndex, SourceSpan},
+    matcher::{MAX_MATCH_STEPS_PER_FILE, MatchMaterialization, find_in_tree},
     pattern::{CompiledPattern, ReplacementTemplate},
     tree::parse_source_tree,
     workspace::MAX_AST_FILE_BYTES,
@@ -130,6 +130,7 @@ pub fn rewrite_source(
         });
     }
 
+    let line_index = LineIndex::new(source);
     let max_output_bytes = options.max_output_bytes.min(MAX_AST_FILE_BYTES);
     let candidate_bytes_cap = max_output_bytes
         .saturating_mul(4)
@@ -140,7 +141,17 @@ pub fn rewrite_source(
 
     for rule in rules {
         let search_cap = options.max_replacements.saturating_add(1);
-        let found = find_in_source(source, language, &rule.pattern, search_cap)?;
+        let remaining_match_budget = candidate_bytes_cap.saturating_sub(candidate_bytes);
+        let found = find_in_tree(
+            source,
+            &tree,
+            &line_index,
+            &rule.pattern,
+            search_cap,
+            MatchMaterialization::Full {
+                max_total_bytes: remaining_match_budget,
+            },
+        )?;
         if found.steps_exhausted {
             return Err(AstError::LimitExceeded {
                 reason: format!(

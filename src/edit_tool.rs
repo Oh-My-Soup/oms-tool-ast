@@ -36,8 +36,9 @@ use crate::{
     rewrite::{RewriteOptions, RewriteRule, rewrite_source, unified_diff},
     workspace::{
         BrokerTextRead, CommitError, ConfinedRootMode, DiscoveryRequest, FencingEpochs,
-        MAX_AST_FILE_BYTES, RegisteredConfinedRoot, StagedFileWrite, commit_staged_writes,
-        discover_candidates, format_rollback_suffix, read_source_via_broker, resolve_scope_paths,
+        MAX_AST_FILE_BYTES, RegisteredConfinedRoot, StagedFileWrite, authorize_fs_write,
+        commit_staged_writes, discover_candidates, format_rollback_suffix,
+        has_fs_write_scope_overlap, read_source_via_broker, resolve_scope_paths,
     },
 };
 
@@ -457,6 +458,23 @@ impl Tool for AstEditTool {
         // `#[test]` or C++ `#include` rules from aborting on `Cargo.toml` / `.py` files).
         let compiled_by_lang = compile_rules_table(&raw_ops, language_override)?;
 
+        // Fail closed upfront when non-dry-run editing lacks any `FsWrite` capability covering a
+        // requested scope (`R13`, `B3`, `CS-34`).
+        if !dry_run && !invocation.granted_capabilities.is_empty() {
+            for scope in &scopes {
+                if !has_fs_write_scope_overlap(
+                    &invocation.granted_capabilities,
+                    &root_handle,
+                    scope,
+                ) {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "AST write access under `{}` on root `{root_handle}` denied by granted capabilities",
+                        scope.as_str()
+                    )));
+                }
+            }
+        }
+
         let epochs = FencingEpochs::from_invocation(&invocation);
         ctx.progress
             .emit("staging structural AST rewrites in memory", None, None)
@@ -472,6 +490,7 @@ impl Tool for AstEditTool {
                 filter_set: &filter_set,
                 include_hidden,
                 respect_gitignore,
+                require_write: !dry_run,
                 epochs,
                 confined_root: self.confined_roots.get(&root_handle),
             },
@@ -515,6 +534,7 @@ impl Tool for AstEditTool {
             };
 
             let (text, raw_bytes) = match read_source_via_broker(
+                &invocation.granted_capabilities,
                 &ctx,
                 &root_handle,
                 &candidate.relative_path,
@@ -572,6 +592,24 @@ impl Tool for AstEditTool {
 
             if outcome.replacements.is_empty() || outcome.rewritten == text {
                 continue;
+            }
+
+            // Enforce per-file `FsWrite` capability and `max_write_bytes` before staging any write
+            // (`R13`, `B3`, `CS-34`).
+            if !dry_run
+                && !invocation.granted_capabilities.is_empty()
+                && !authorize_fs_write(
+                    &invocation.granted_capabilities,
+                    &root_handle,
+                    &candidate.relative_path,
+                    outcome.rewritten.len() as u64,
+                )
+            {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "AST file write of {} bytes to `{}` under root `{root_handle}` denied by granted capabilities",
+                    outcome.rewritten.len(),
+                    candidate.relative_path.as_str()
+                )));
             }
 
             // Enforce per-file write size cap (2 MiB, matching `oms-module.toml max_write_bytes`).
@@ -654,8 +692,14 @@ impl Tool for AstEditTool {
         // Phase 2: Commit atomically with conflict detection and reverse-order rollback unless
         // `dry_run` is enabled.
         if !dry_run {
-            if let Err(commit_err) =
-                commit_staged_writes(&ctx, &root_handle, epochs, &staged_writes).await
+            if let Err(commit_err) = commit_staged_writes(
+                &invocation.granted_capabilities,
+                &ctx,
+                &root_handle,
+                epochs,
+                &staged_writes,
+            )
+            .await
             {
                 match commit_err {
                     CommitError::Security(sdk_err) => return Err(sdk_err),

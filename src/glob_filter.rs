@@ -204,7 +204,13 @@ fn validate_glob(pattern: &str) -> Result<(), SdkError> {
             "glob pattern must not contain NUL bytes".to_owned(),
         ));
     }
-    if pattern.starts_with('!') || normalize_glob(pattern).starts_with('!') {
+    let normalized = normalize_glob(pattern);
+    if normalized.is_empty() {
+        return Err(SdkError::InvalidArgument(format!(
+            "malformed glob pattern `{pattern}`: pattern must not be empty after normalizing slashes"
+        )));
+    }
+    if pattern.starts_with('!') || normalized.starts_with('!') {
         return Err(SdkError::InvalidArgument(format!(
             "malformed glob pattern `{pattern}`: unexpected leading `!`"
         )));

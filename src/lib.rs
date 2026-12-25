@@ -44,7 +44,10 @@ pub use grep_tool::{
 pub use language::{Language, SUPPORTED_LANGUAGES_LIST};
 pub use lexer::{DelimKind, MAX_TOKENS_PER_FILE, MAX_TOKENS_PER_PATTERN, Token, TokenKind};
 pub use line_index::{ByteSpan, LineIndex, SourcePos, SourceSpan};
-pub use matcher::{AstMatch, MAX_MATCH_STEPS_PER_FILE, SourceSearchReport, find_in_source};
+pub use matcher::{
+    AstMatch, MAX_MATCH_STEPS_PER_FILE, MAX_MATERIALIZED_MATCH_BYTES, SourceSearchReport,
+    find_in_source,
+};
 use oms_contracts::{ContractSlot, ResourceHandleId, TrustClass};
 use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};

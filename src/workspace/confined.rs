@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use oms_contracts::{RelativeResourcePath, ResourceHandleId, ToolInvocation};
+use oms_contracts::{CapabilitySpec, RelativeResourcePath, ResourceHandleId, ToolInvocation};
 use oms_platform_fs_safe::{
     DEFAULT_WALK_MAX_DEPTH, EntryKind, SafeDir, WalkConfig, WalkLimitReason, WalkReport,
     walk_confined,
@@ -11,13 +11,13 @@ use oms_platform_fs_safe::{
 use oms_sdk::{
     HostFsEntryKind, HostFsListRequest, HostFsReadRequest, HostFsStatRequest, SdkError,
     ToolExecutionContext,
-    fs_grant::{authorize_fs_glob, authorize_fs_read},
+    fs_grant::{authorize_fs_glob, authorize_fs_list, authorize_fs_read},
 };
 
 use super::{
     CandidateFile, DiscoveryOutcome, DiscoveryRequest, FencingEpochs, MAX_AST_FILE_BYTES,
-    MAX_FILES_SCANNED, is_unsupported_op, map_fs_safe_error, resolve_walked_file_language,
-    single_file_outcome, strip_scope_prefix,
+    MAX_FILES_SCANNED, authorize_single_file_grants, authorize_walked_candidate, is_unsupported_op,
+    map_fs_safe_error, resolve_walked_file_language, single_file_outcome, strip_scope_prefix,
 };
 
 /// Maximum top-level sibling exclusion rules synthesized for scoped local walks (`CS-37`).
@@ -62,7 +62,7 @@ pub(super) async fn discover_via_confined_dir(
                 capability_epoch: req.epochs.capability,
             })
             .await?;
-        return walk_and_collect_confined(ctx, req, scope, safe_dir).await;
+        return walk_and_collect_confined(invocation, ctx, req, scope, safe_dir).await;
     }
 
     if !can_glob_dir && !can_read_file {
@@ -76,7 +76,7 @@ pub(super) async fn discover_via_confined_dir(
     // Single-file-only grant (`allow_list_dir: false` or `allow_subdirectories: false`): authorize
     // via `fs_stat` (or fallback 1-byte `fs_read` probe) instead of requiring recursive glob grants.
     if !can_glob_dir {
-        return authorize_single_file_confined(ctx, req, scope, safe_dir).await;
+        return authorize_single_file_confined(invocation, ctx, req, scope, safe_dir).await;
     }
 
     // Revalidate fencing epochs and root handle via broker before touching `safe_dir`.
@@ -92,14 +92,14 @@ pub(super) async fn discover_via_confined_dir(
         })
         .await;
 
-    let is_single_file = match scope_list_res {
+    let single_file_byte_len = match scope_list_res {
         Ok(_) => {
             let info = safe_dir
                 .stat_entry(scope.as_str())
                 .map_err(map_fs_safe_error)?;
             match info.kind {
-                EntryKind::File => true,
-                EntryKind::Directory => false,
+                EntryKind::File => Some(info.size_bytes.unwrap_or(1)),
+                EntryKind::Directory => None,
                 EntryKind::Symlink => {
                     return Err(SdkError::CapabilityDenied(format!(
                         "symlink target `{}` is blocked by workspace confinement",
@@ -120,7 +120,7 @@ pub(super) async fn discover_via_confined_dir(
                 .stat_entry(scope.as_str())
                 .map_err(map_fs_safe_error)?;
             match info.kind {
-                EntryKind::File => true,
+                EntryKind::File => Some(info.size_bytes.unwrap_or(1)),
                 EntryKind::Symlink => {
                     return Err(SdkError::CapabilityDenied(format!(
                         "symlink target `{}` is blocked by workspace confinement",
@@ -138,21 +138,22 @@ pub(super) async fn discover_via_confined_dir(
         Err(err) => return Err(err),
     };
 
-    if is_single_file {
-        if !can_read_file {
-            return Err(SdkError::CapabilityDenied(format!(
-                "AST file read on `{}` under root `{}` denied by granted capabilities",
-                scope.as_str(),
-                req.root_handle
-            )));
-        }
+    if let Some(byte_len) = single_file_byte_len {
+        authorize_single_file_grants(
+            &invocation.granted_capabilities,
+            req.root_handle,
+            scope,
+            byte_len,
+            req.require_write,
+        )?;
         return Ok(single_file_outcome(scope, req.language_override));
     }
 
-    walk_and_collect_confined(ctx, req, scope, safe_dir).await
+    walk_and_collect_confined(invocation, ctx, req, scope, safe_dir).await
 }
 
 async fn authorize_single_file_confined(
+    invocation: &ToolInvocation,
     ctx: &ToolExecutionContext,
     req: &DiscoveryRequest<'_>,
     scope: &RelativeResourcePath,
@@ -179,6 +180,13 @@ async fn authorize_single_file_confined(
             }
             match stat.kind {
                 Some(HostFsEntryKind::File) => {
+                    authorize_single_file_grants(
+                        &invocation.granted_capabilities,
+                        req.root_handle,
+                        scope,
+                        stat.byte_size,
+                        req.require_write,
+                    )?;
                     Ok(single_file_outcome(scope, req.language_override))
                 }
                 Some(HostFsEntryKind::Symlink) => Err(SdkError::CapabilityDenied(format!(
@@ -217,7 +225,16 @@ async fn authorize_single_file_confined(
                         .stat_entry(scope.as_str())
                         .map_err(map_fs_safe_error)?;
                     match info.kind {
-                        EntryKind::File => Ok(single_file_outcome(scope, req.language_override)),
+                        EntryKind::File => {
+                            authorize_single_file_grants(
+                                &invocation.granted_capabilities,
+                                req.root_handle,
+                                scope,
+                                info.size_bytes.unwrap_or(1),
+                                req.require_write,
+                            )?;
+                            Ok(single_file_outcome(scope, req.language_override))
+                        }
                         EntryKind::Symlink => Err(SdkError::CapabilityDenied(format!(
                             "symlink target `{}` is blocked by workspace confinement",
                             scope.as_str()
@@ -260,6 +277,7 @@ async fn authorize_single_file_confined(
 }
 
 async fn walk_and_collect_confined(
+    invocation: &ToolInvocation,
     ctx: &ToolExecutionContext,
     req: &DiscoveryRequest<'_>,
     scope: &RelativeResourcePath,
@@ -271,6 +289,7 @@ async fn walk_and_collect_confined(
     }
 
     let report = walk_confined_authorized(
+        &invocation.granted_capabilities,
         ctx,
         safe_dir,
         req.root_handle,
@@ -308,6 +327,15 @@ async fn walk_and_collect_confined(
                 entry.rel_path
             ))
         })?;
+        if !authorize_walked_candidate(
+            &invocation.granted_capabilities,
+            req.root_handle,
+            &rel_path,
+            entry.byte_len,
+            req.require_write,
+        ) {
+            continue;
+        }
         if candidates.len() >= MAX_FILES_SCANNED {
             truncated = true;
             break;
@@ -331,9 +359,10 @@ async fn walk_and_collect_confined(
 /// before descending or accepting walk results (`R13`, `B3`, `CS-34`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "authorized confined walk forwards explicit root, scope, filters, and fencing epochs"
+    reason = "authorized confined walk forwards explicit grants, root, scope, filters, and fencing epochs"
 )]
 async fn walk_confined_authorized(
+    granted_capabilities: &[CapabilitySpec],
     ctx: &ToolExecutionContext,
     safe_dir: &SafeDir,
     root_handle: &ResourceHandleId,
@@ -392,6 +421,7 @@ async fn walk_confined_authorized(
 
         // Verify any concurrently created intermediate/ancestor directory before accepting `report`.
         authorize_dir_batch(
+            granted_capabilities,
             ctx,
             root_handle,
             &required_dirs,
@@ -417,6 +447,7 @@ async fn walk_confined_authorized(
         }
 
         authorize_dir_batch(
+            granted_capabilities,
             ctx,
             root_handle,
             &frontier_dirs,
@@ -449,6 +480,7 @@ fn collect_ancestor_dirs(
 }
 
 async fn authorize_dir_batch(
+    granted_capabilities: &[CapabilitySpec],
     ctx: &ToolExecutionContext,
     root_handle: &ResourceHandleId,
     dirs: &BTreeSet<String>,
@@ -467,6 +499,13 @@ async fn authorize_dir_batch(
                 "cannot authorize confined directory `{dir_str}`: {err}"
             ))
         })?;
+        if !granted_capabilities.is_empty()
+            && !authorize_fs_list(granted_capabilities, root_handle, &rel_path)
+        {
+            return Err(SdkError::CapabilityDenied(format!(
+                "AST directory listing under `{dir_str}` on root `{root_handle}` denied by granted capabilities"
+            )));
+        }
         ctx.host_caps
             .fs_list(HostFsListRequest {
                 root_handle: root_handle.clone(),

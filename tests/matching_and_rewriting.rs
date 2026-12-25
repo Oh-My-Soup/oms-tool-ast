@@ -4,10 +4,12 @@
 
 use std::collections::BTreeMap;
 
+use oms_sdk::SdkError;
 use oms_tool_ast::{
-    AstError, CompiledPattern, Language, MAX_AST_FILE_BYTES, MAX_NESTING_DEPTH, MAX_PATTERN_BYTES,
-    MAX_REPLACEMENT_BYTES, MetaVarName, ReplacementTemplate, RewriteOptions, RewriteRule,
-    find_in_source, parse_source_tree, rewrite_source, unified_diff,
+    AstError, CompiledPattern, GlobFilterSet, Language, MAX_AST_FILE_BYTES,
+    MAX_MATERIALIZED_MATCH_BYTES, MAX_NESTING_DEPTH, MAX_PATTERN_BYTES, MAX_REPLACEMENT_BYTES,
+    MetaVarName, ReplacementTemplate, RewriteOptions, RewriteRule, find_in_source,
+    parse_source_tree, rewrite_source, unified_diff,
 };
 
 fn mv(name: &str) -> MetaVarName {
@@ -913,4 +915,111 @@ export function View() {
     let div_hits = find_in_source(tsx_source, Language::TypeScript, &div_pat, 10).unwrap();
     assert_eq!(div_hits.matches.len(), 1);
     assert_eq!(div_hits.matches[0].text, "<div></div>");
+}
+
+#[test]
+fn nested_large_braces_exceed_materialized_match_budget_fail_closed() {
+    let payload = "a".repeat(1_800_000);
+    let nested_source = format!(
+        "{}\"{payload}\"{}",
+        "{".repeat(MAX_NESTING_DEPTH),
+        "}".repeat(MAX_NESTING_DEPTH)
+    );
+    assert!(nested_source.len() < MAX_AST_FILE_BYTES);
+    assert_eq!(MAX_MATERIALIZED_MATCH_BYTES, MAX_AST_FILE_BYTES * 4);
+
+    // Named variadic capture would amplify 256 nested matches to ~900 MiB if unbounded.
+    let capture_pat = CompiledPattern::compile("{ $$$BODY }", Language::Rust).unwrap();
+    let capture_err = find_in_source(
+        &nested_source,
+        Language::Rust,
+        &capture_pat,
+        MAX_NESTING_DEPTH,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            &capture_err,
+            AstError::LimitExceeded { reason } if reason.contains("materialized match and capture bytes")
+        ),
+        "expected materialized byte budget LimitExceeded, got {capture_err:?}"
+    );
+
+    // Anonymous wildcard without captures still amplifies matched texts and must fail closed.
+    let anon_pat = CompiledPattern::compile("{ $$$ }", Language::Rust).unwrap();
+    let anon_err =
+        find_in_source(&nested_source, Language::Rust, &anon_pat, MAX_NESTING_DEPTH).unwrap_err();
+    assert!(matches!(anon_err, AstError::LimitExceeded { .. }));
+
+    // `rewrite_source` enforces the same materialized match budget before allocating replacements.
+    let rule = RewriteRule::compile("{ $$$BODY }", "{ /* replaced */ }", Language::Rust).unwrap();
+    let rewrite_err = rewrite_source(
+        "nested.rs",
+        &nested_source,
+        Language::Rust,
+        &[rule],
+        RewriteOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            &rewrite_err,
+            AstError::LimitExceeded { reason } if reason.contains("materialized match and capture bytes")
+        ),
+        "expected rewrite_source materialized budget LimitExceeded, got {rewrite_err:?}"
+    );
+
+    // Custom tight `max_output_bytes` also bounds materialized match bytes inside `rewrite_source`.
+    let medium_payload = "b".repeat(2_048);
+    let medium_nested = format!("{}\"{medium_payload}\"{}", "{".repeat(10), "}".repeat(10));
+    let medium_rule = RewriteRule::compile("{ $$$BODY }", "{}", Language::Rust).unwrap();
+    let tight_err = rewrite_source(
+        "tight.rs",
+        &medium_nested,
+        Language::Rust,
+        &[medium_rule],
+        RewriteOptions {
+            max_output_bytes: 1_024,
+            ..RewriteOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(tight_err, AstError::LimitExceeded { .. }));
+
+    // Legitimate nested code comfortably within the byte budget continues to match cleanly.
+    let small_nested = "{{{ let v = 1; }}}";
+    let small_report = find_in_source(small_nested, Language::Rust, &capture_pat, 10).unwrap();
+    assert_eq!(small_report.matches.len(), 3);
+}
+
+#[test]
+fn slash_only_glob_patterns_are_rejected_fail_closed() {
+    for invalid_inline in [
+        "/", "///", "./", "././", ".//", "!/", "!///", "!./", "*.rs;!/", "*.rs;/",
+    ] {
+        let err = GlobFilterSet::parse(Some(invalid_inline), None).unwrap_err();
+        assert!(
+            matches!(err, SdkError::InvalidArgument(_)),
+            "expected InvalidArgument for inline glob `{invalid_inline}`, got {err:?}"
+        );
+    }
+
+    for invalid_exclude in ["/", "///", "./", "././", "!/", "!./"] {
+        let excludes = vec![invalid_exclude.to_owned()];
+        let err = GlobFilterSet::parse(None, Some(&excludes)).unwrap_err();
+        assert!(
+            matches!(err, SdkError::InvalidArgument(_)),
+            "expected InvalidArgument for exclude glob `{invalid_exclude}`, got {err:?}"
+        );
+    }
+
+    // Valid anchored and relative patterns continue to parse and filter normally.
+    let valid = GlobFilterSet::parse(
+        Some("./src/**/*.rs;!/target/"),
+        Some(&["/generated/".to_owned()]),
+    )
+    .unwrap();
+    assert!(valid.matches("src/lib.rs"));
+    assert!(!valid.matches("target/debug/lib.rs"));
+    assert!(!valid.matches("generated/code.rs"));
 }

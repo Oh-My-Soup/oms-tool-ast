@@ -2,20 +2,30 @@
 //! (`$$$ARGS`, `$$$`) metavariables, repeated-metavariable structural equality, operator-aware
 //! expression boundaries, and bounded match step budgets (`CS-37`).
 
+mod materialize;
 mod syntax;
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use self::syntax::{
-    binary_operator_precedence, compute_generic_closer_flags, is_assignment_punct,
-    is_binary_op_after_value, is_disallowed_expr_start, is_expression_continuation_start,
-    is_hard_barrier_atom, is_mid_postfix_chain, is_postfix_anchor, is_postfix_chain_part,
-    is_postfix_continuation, is_single_meta_node, is_statement_keyword_node,
-    is_trailing_expr_terminator, is_valid_leading_span, is_valid_single_span, is_value_ending_node,
-    leading_anchor_precedence, looks_like_generic_open, node_matches_literal_anchor,
-    preceding_operator_precedence, step_generic_angle_depth, supports_ternary_question,
+pub use self::materialize::MAX_MATERIALIZED_MATCH_BYTES;
+pub(crate) use self::materialize::{MatchMaterialization, truncate_utf8_with_ellipsis};
+use self::{
+    materialize::{
+        full_match_byte_size, materialize_captures, materialize_truncated_captures,
+        materialized_ast_match_bytes,
+    },
+    syntax::{
+        binary_operator_precedence, compute_generic_closer_flags, is_assignment_punct,
+        is_binary_op_after_value, is_disallowed_expr_start, is_expression_continuation_start,
+        is_hard_barrier_atom, is_mid_postfix_chain, is_postfix_anchor, is_postfix_chain_part,
+        is_postfix_continuation, is_single_meta_node, is_statement_keyword_node,
+        is_trailing_expr_terminator, is_valid_leading_span, is_valid_single_span,
+        is_value_ending_node, leading_anchor_precedence, looks_like_generic_open,
+        node_matches_literal_anchor, preceding_operator_precedence, step_generic_angle_depth,
+        supports_ternary_question,
+    },
 };
 use crate::{
     error::AstError,
@@ -23,7 +33,7 @@ use crate::{
     lexer::{DelimKind, TokenKind},
     line_index::{ByteSpan, LineIndex, SourceSpan},
     pattern::{CompiledPattern, MetaVarName},
-    tree::{TokenNode, nodes_structural_eq, parse_source_tree},
+    tree::{ParsedTree, TokenNode, nodes_structural_eq, parse_source_tree},
 };
 
 /// Maximum backtracking matcher steps permitted per source file (`CS-37`).
@@ -54,28 +64,73 @@ pub struct SourceSearchReport {
 }
 
 /// Search `source` (parsed as `language`) for structural matches of `pattern`, collecting at most
-/// `max_matches` hits.
+/// `max_matches` hits while enforcing [`MAX_MATERIALIZED_MATCH_BYTES`] fail-closed (`CS-37`).
 pub fn find_in_source(
     source: &str,
     language: Language,
     pattern: &CompiledPattern,
     max_matches: usize,
 ) -> Result<SourceSearchReport, AstError> {
-    let tree = parse_source_tree(source, language)?;
-    let line_index = LineIndex::new(source);
-    let mut ctx = MatchSearchCtx {
+    find_in_source_with_materialization(
         source,
         language,
-        line_index: &line_index,
+        pattern,
+        max_matches,
+        MatchMaterialization::Full {
+            max_total_bytes: MAX_MATERIALIZED_MATCH_BYTES,
+        },
+    )
+}
+
+pub(crate) fn find_in_source_with_materialization(
+    source: &str,
+    language: Language,
+    pattern: &CompiledPattern,
+    max_matches: usize,
+    materialization: MatchMaterialization,
+) -> Result<SourceSearchReport, AstError> {
+    let tree = parse_source_tree(source, language)?;
+    let line_index = LineIndex::new(source);
+    find_in_tree(
+        source,
+        &tree,
+        &line_index,
+        pattern,
+        max_matches,
+        materialization,
+    )
+}
+
+pub(crate) fn find_in_tree(
+    source: &str,
+    tree: &ParsedTree,
+    line_index: &LineIndex<'_>,
+    pattern: &CompiledPattern,
+    max_matches: usize,
+    materialization: MatchMaterialization,
+) -> Result<SourceSearchReport, AstError> {
+    let mut ctx = MatchSearchCtx {
+        source,
+        language: tree.language,
+        line_index,
         pattern: &pattern.nodes,
         max_matches,
         steps_remaining: MAX_MATCH_STEPS_PER_FILE,
+        materialization,
+        materialized_bytes: 0,
+        budget_exceeded: None,
         matches: Vec::new(),
         limit_reached: false,
         steps_exhausted: false,
     };
 
     ctx.search_slice(&tree.nodes);
+
+    if let Some(cap) = ctx.budget_exceeded {
+        return Err(AstError::LimitExceeded {
+            reason: format!("materialized match and capture bytes exceeded budget of {cap} bytes"),
+        });
+    }
 
     // Deterministic order by (start, end); deduplicate identical spans.
     ctx.matches.sort_by(|left, right| {
@@ -89,7 +144,7 @@ pub fn find_in_source(
         left.span.bytes == right.span.bytes && left.captures == right.captures
     });
 
-    let mut warnings = tree.diagnostics;
+    let mut warnings = tree.diagnostics.clone();
     if ctx.steps_exhausted {
         ctx.limit_reached = true;
         warnings.push(format!(
@@ -112,6 +167,9 @@ struct MatchSearchCtx<'src> {
     pattern: &'src [TokenNode],
     max_matches: usize,
     steps_remaining: usize,
+    materialization: MatchMaterialization,
+    materialized_bytes: usize,
+    budget_exceeded: Option<usize>,
     matches: Vec<AstMatch>,
     limit_reached: bool,
     steps_exhausted: bool,
@@ -206,14 +264,10 @@ impl MatchSearchCtx<'_> {
                     {
                         let byte_span =
                             ByteSpan::new(first_node.span().start, last_node.span().end);
-                        let matched_text =
-                            byte_span.slice(self.source).unwrap_or_default().to_owned();
-                        let captures = materialize_captures(self.source, &env);
-                        self.matches.push(AstMatch {
-                            span: self.line_index.span(byte_span),
-                            text: matched_text,
-                            captures,
-                        });
+                        self.push_match(byte_span, &env);
+                        if self.budget_exceeded.is_some() {
+                            return;
+                        }
                     }
                 }
             }
@@ -817,19 +871,68 @@ impl MatchSearchCtx<'_> {
         }
         cursor
     }
-}
 
-fn materialize_captures(source: &str, env: &Bindings<'_>) -> BTreeMap<MetaVarName, String> {
-    let mut out = BTreeMap::new();
-    for (name, slice) in env {
-        let text = match (slice.first(), slice.last()) {
-            (Some(first), Some(last)) => ByteSpan::new(first.span().start, last.span().end)
-                .slice(source)
-                .unwrap_or_default()
-                .to_owned(),
-            _ => String::new(),
-        };
-        out.insert(name.clone(), text);
+    fn fail_materialization_budget(&mut self, cap: usize) {
+        self.budget_exceeded = Some(cap);
+        self.limit_reached = true;
+        self.matches.clear();
     }
-    out
+
+    fn push_match(&mut self, byte_span: ByteSpan, env: &Bindings<'_>) {
+        let raw_text = byte_span.slice(self.source).unwrap_or_default();
+        match self.materialization {
+            MatchMaterialization::Full { max_total_bytes } => {
+                let Some(needed_bytes) = full_match_byte_size(self.source, raw_text, env) else {
+                    self.fail_materialization_budget(max_total_bytes);
+                    return;
+                };
+                let Some(next_total) = self
+                    .materialized_bytes
+                    .checked_add(needed_bytes)
+                    .filter(|&total| total <= max_total_bytes)
+                else {
+                    self.fail_materialization_budget(max_total_bytes);
+                    return;
+                };
+                self.materialized_bytes = next_total;
+                let captures = materialize_captures(self.source, env);
+                self.matches.push(AstMatch {
+                    span: self.line_index.span(byte_span),
+                    text: raw_text.to_owned(),
+                    captures,
+                });
+            }
+            MatchMaterialization::Truncated {
+                max_text_bytes,
+                max_captures_total_bytes,
+                max_total_bytes,
+            } => {
+                let text = truncate_utf8_with_ellipsis(raw_text, max_text_bytes);
+                let captures = materialize_truncated_captures(
+                    self.source,
+                    env,
+                    max_text_bytes,
+                    max_captures_total_bytes,
+                );
+                let Some(match_bytes) = materialized_ast_match_bytes(&text, &captures) else {
+                    self.fail_materialization_budget(max_total_bytes);
+                    return;
+                };
+                let Some(next_total) = self
+                    .materialized_bytes
+                    .checked_add(match_bytes)
+                    .filter(|&total| total <= max_total_bytes)
+                else {
+                    self.fail_materialization_budget(max_total_bytes);
+                    return;
+                };
+                self.materialized_bytes = next_total;
+                self.matches.push(AstMatch {
+                    span: self.line_index.span(byte_span),
+                    text,
+                    captures,
+                });
+            }
+        }
+    }
 }

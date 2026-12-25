@@ -2,6 +2,7 @@
 //! commits with optimistic conflict detection and reverse-order rollback (`R13`, `B3`, `CS-37`).
 
 mod confined;
+mod grants;
 mod io;
 
 use std::{
@@ -10,19 +11,26 @@ use std::{
 };
 
 use oms_contracts::{
-    CapabilityEpoch, LeaseEpoch, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
-    ToolInvocation,
+    CapabilityEpoch, CapabilitySpec, LeaseEpoch, PolicyEpoch, RelativeResourcePath,
+    ResourceHandleId, ToolInvocation,
 };
 use oms_platform_fs_safe::{DEFAULT_WALK_MAX_DEPTH, FsSafeError, SafeDir};
 use oms_sdk::{
     HostFsEntryKind, HostFsGlobRequest, HostFsListRequest, HostFsStatRequest, SdkError,
     ToolExecutionContext,
+    fs_grant::{authorize_fs_glob, authorize_fs_list, authorize_fs_read},
 };
 
 use self::confined::discover_via_confined_dir;
-pub(crate) use self::io::{
-    BrokerTextRead, CommitError, StagedFileWrite, commit_staged_writes, format_rollback_suffix,
-    read_source_via_broker,
+pub(crate) use self::{
+    grants::{
+        authorize_fs_write, authorize_single_file_grants, authorize_walked_candidate,
+        grant_effective_max_read_bytes, has_fs_write_scope_overlap,
+    },
+    io::{
+        BrokerTextRead, CommitError, StagedFileWrite, commit_staged_writes, format_rollback_suffix,
+        read_source_via_broker,
+    },
 };
 use crate::{
     glob_filter::{GlobFilterSet, has_hidden_component},
@@ -114,6 +122,7 @@ pub(crate) struct DiscoveryRequest<'req> {
     pub(crate) filter_set: &'req GlobFilterSet,
     pub(crate) include_hidden: bool,
     pub(crate) respect_gitignore: bool,
+    pub(crate) require_write: bool,
     pub(crate) epochs: FencingEpochs,
     pub(crate) confined_root: Option<&'req RegisteredConfinedRoot>,
 }
@@ -214,6 +223,32 @@ async fn discover_single_scope(
             discover_via_confined_dir(invocation, ctx, req, scope, &local.dir).await
         }
         maybe_local => {
+            let has_grants = !invocation.granted_capabilities.is_empty();
+            let can_glob_dir = !has_grants
+                || authorize_fs_glob(
+                    &invocation.granted_capabilities,
+                    req.root_handle,
+                    scope,
+                    true,
+                );
+            let can_read_file = !has_grants
+                || authorize_fs_read(&invocation.granted_capabilities, req.root_handle, scope, 1);
+
+            if scope.is_root() && !can_glob_dir {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "AST traversal under `{}` on root `{}` denied by granted capabilities",
+                    scope.as_str(),
+                    req.root_handle
+                )));
+            }
+            if !can_glob_dir && !can_read_file {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "AST access to `{}` on root `{}` denied by granted capabilities",
+                    scope.as_str(),
+                    req.root_handle
+                )));
+            }
+
             // Check whether explicit non-root scope is a regular file, symlink, or directory.
             if !scope.is_root() {
                 match ctx
@@ -237,6 +272,13 @@ async fn discover_single_scope(
                         }
                         match stat.kind {
                             Some(HostFsEntryKind::File) => {
+                                authorize_single_file_grants(
+                                    &invocation.granted_capabilities,
+                                    req.root_handle,
+                                    scope,
+                                    stat.byte_size,
+                                    req.require_write,
+                                )?;
                                 return Ok(single_file_outcome(scope, req.language_override));
                             }
                             Some(HostFsEntryKind::Symlink) => {
@@ -251,6 +293,13 @@ async fn discover_single_scope(
                                     scope.as_str()
                                 )));
                             }
+                            Some(HostFsEntryKind::Directory) if !can_glob_dir => {
+                                return Err(SdkError::CapabilityDenied(format!(
+                                    "AST directory traversal under `{}` on root `{}` denied by granted capabilities",
+                                    scope.as_str(),
+                                    req.root_handle
+                                )));
+                            }
                             Some(HostFsEntryKind::Directory) | None => {}
                         }
                     }
@@ -258,6 +307,19 @@ async fn discover_single_scope(
                         // Proxy lacks `fs_stat`; probe via `fs_list` / `fs_read` below.
                     }
                     Err(err) => return Err(err),
+                }
+
+                // Single-file-only grant when `fs_stat` was unavailable: avoid directory globbing
+                // and let brokered `fs_read` revalidate regular-file access and size caps.
+                if !can_glob_dir {
+                    authorize_single_file_grants(
+                        &invocation.granted_capabilities,
+                        req.root_handle,
+                        scope,
+                        1,
+                        req.require_write,
+                    )?;
+                    return Ok(single_file_outcome(scope, req.language_override));
                 }
             }
 
@@ -311,6 +373,15 @@ async fn discover_single_scope(
                         else {
                             continue;
                         };
+                        if !authorize_walked_candidate(
+                            &invocation.granted_capabilities,
+                            req.root_handle,
+                            &entry.relative_path,
+                            entry.byte_size,
+                            req.require_write,
+                        ) {
+                            continue;
+                        }
                         candidates.push(CandidateFile {
                             relative_path: entry.relative_path,
                             language,
@@ -327,12 +398,25 @@ async fn discover_single_scope(
                     if let Some(local) = maybe_local {
                         discover_via_confined_dir(invocation, ctx, req, scope, &local.dir).await
                     } else {
-                        discover_via_broker_list_bfs(ctx, req, scope).await
+                        discover_via_broker_list_bfs(
+                            &invocation.granted_capabilities,
+                            ctx,
+                            req,
+                            scope,
+                        )
+                        .await
                     }
                 }
                 Err(SdkError::InvalidArgument(_)) if !scope.is_root() => {
                     // Brokers map `NotADirectory` on `fs_glob` to `InvalidArgument` only after
                     // validating epochs and root handle; verify regular file via `fs_read`.
+                    authorize_single_file_grants(
+                        &invocation.granted_capabilities,
+                        req.root_handle,
+                        scope,
+                        1,
+                        req.require_write,
+                    )?;
                     Ok(single_file_outcome(scope, req.language_override))
                 }
                 Err(err) => Err(err),
@@ -369,6 +453,7 @@ fn single_file_outcome(
 /// Fallback recursive BFS over [`oms_sdk::HostCapProxy::fs_list`] for minimal proxies that only
 /// implement `fs_read` and `fs_list`.
 async fn discover_via_broker_list_bfs(
+    granted_capabilities: &[CapabilitySpec],
     ctx: &ToolExecutionContext,
     req: &DiscoveryRequest<'_>,
     scope: &RelativeResourcePath,
@@ -382,6 +467,15 @@ async fn discover_via_broker_list_bfs(
     while let Some((dir_path, depth)) = queue.pop_front() {
         if ctx.cancel.is_cancelled() {
             return Err(SdkError::Cancelled("AST traversal cancelled".to_owned()));
+        }
+        if !granted_capabilities.is_empty()
+            && !authorize_fs_list(granted_capabilities, req.root_handle, &dir_path)
+        {
+            return Err(SdkError::CapabilityDenied(format!(
+                "AST directory listing under `{}` on root `{}` denied by granted capabilities",
+                dir_path.as_str(),
+                req.root_handle
+            )));
         }
         let listing = match ctx
             .host_caps
@@ -398,6 +492,13 @@ async fn discover_via_broker_list_bfs(
             Ok(resp) => resp,
             Err(SdkError::InvalidArgument(_)) if depth == 0 && !scope.is_root() => {
                 // Single-file target when `fs_stat` and `fs_glob` are absent.
+                authorize_single_file_grants(
+                    granted_capabilities,
+                    req.root_handle,
+                    scope,
+                    1,
+                    req.require_write,
+                )?;
                 return Ok(single_file_outcome(scope, req.language_override));
             }
             Err(err) => return Err(err),
@@ -441,6 +542,15 @@ async fn discover_via_broker_list_bfs(
             else {
                 continue;
             };
+            if !authorize_walked_candidate(
+                granted_capabilities,
+                req.root_handle,
+                &child_path,
+                entry.byte_size,
+                req.require_write,
+            ) {
+                continue;
+            }
             // `fs_list` reports non-directory symlinks with `is_dir: false`; filter them out
             // eagerly via `fs_stat` when supported (otherwise `read_source_via_broker` skips
             // non-explicit symlinks cleanly instead of aborting the walk).

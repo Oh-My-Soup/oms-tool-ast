@@ -31,7 +31,7 @@ use oms_security_runtime::{BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, Li
 use oms_tool_ast::{
     AST_EDIT_TOOL_ID, AST_GREP_TOOL_ID, AstEditTool, AstGrepTool, MAX_AST_EDIT_OUTPUT_BYTES,
     MAX_AST_FILE_BYTES, MAX_AST_GREP_OUTPUT_BYTES, MAX_EDIT_SNIPPET_BYTES, MAX_MATCH_TEXT_BYTES,
-    MODULE_ID, MODULE_VERSION, PUBLISHER_ID, build_rpc_server, handshake_info,
+    MAX_NESTING_DEPTH, MODULE_ID, MODULE_VERSION, PUBLISHER_ID, build_rpc_server, handshake_info,
     module_manifest_toml,
 };
 use oms_wire::WireLimits;
@@ -1664,5 +1664,511 @@ async fn ast_grep_warns_and_ast_edit_aborts_without_writes_when_matcher_step_bud
     assert_eq!(edit_out.details_json["applied"], false);
     assert_eq!(ws.read_file("src/heavy.rs"), orig);
 
+    drop(broker);
+}
+
+#[tokio::test]
+async fn ast_grep_truncates_nested_large_matches_and_ast_edit_aborts_amplified_nested_file() {
+    let ws = TempWorkspace::new("nested-memory-bounds");
+    let payload = "z".repeat(1_500_000);
+    let nested = format!(
+        "{}\"{payload}\"{}\n",
+        "{".repeat(MAX_NESTING_DEPTH),
+        "}".repeat(MAX_NESTING_DEPTH)
+    );
+    assert!(nested.len() < MAX_AST_FILE_BYTES);
+    for idx in 0..4 {
+        ws.write_file(&format!("nested/file_{idx}.rs"), &nested);
+    }
+
+    let broker = build_broker(&ws.root, true, 1);
+
+    // `ast_grep` truncates match texts and captures during materialization and bounds retained
+    // page hits instead of buffering gigabytes across nested 1.5 MiB files.
+    let grep_out = AstGrepTool::new()
+        .execute(
+            make_invocation(
+                AST_GREP_TOOL_ID,
+                json!({
+                    "pat": "{ $$$BODY }",
+                    "path": "nested",
+                    "max_matches_per_file": 200,
+                    "limit": 200
+                }),
+                1,
+            ),
+            make_ctx(broker.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(!grep_out.is_error);
+    assert_eq!(grep_out.details_json["total_matches"], 800);
+    assert_eq!(grep_out.details_json["file_count"], 4);
+    assert_eq!(grep_out.details_json["output_truncated"], true);
+    assert_eq!(grep_out.details_json["limit_reached"], true);
+    let text_len = match grep_out.content_blocks.first() {
+        Some(ContentBlock::Text { text }) => text.len(),
+        other => panic!("expected text content block, got {other:?}"),
+    };
+    assert!(text_len <= MAX_AST_GREP_OUTPUT_BYTES);
+    let matches_json = grep_out.details_json["matches"].as_array().unwrap();
+    assert_ne!(matches_json.len(), 0);
+    assert!(
+        serde_json::to_string(&grep_out.details_json["matches"])
+            .unwrap()
+            .len()
+            <= MAX_AST_GREP_OUTPUT_BYTES
+    );
+    for item in matches_json {
+        assert!(item["text"].as_str().unwrap().len() <= MAX_MATCH_TEXT_BYTES);
+        assert!(item["captures"]["BODY"].as_str().unwrap().len() <= MAX_MATCH_TEXT_BYTES);
+    }
+
+    // Offset pagination (`skip`) continues to report exact totals without retaining skipped hits.
+    let paged_out = AstGrepTool::new()
+        .execute(
+            make_invocation(
+                AST_GREP_TOOL_ID,
+                json!({
+                    "pat": "{ $$$BODY }",
+                    "path": "nested",
+                    "max_matches_per_file": 200,
+                    "skip": 798,
+                    "limit": 5
+                }),
+                1,
+            ),
+            make_ctx(broker.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(!paged_out.is_error);
+    assert_eq!(paged_out.details_json["total_matches"], 800);
+    assert_eq!(paged_out.details_json["match_count"], 2);
+    assert_eq!(
+        paged_out.details_json["matches"][0]["path"],
+        "nested/file_3.rs"
+    );
+
+    // `ast_edit` fails closed inside `MatchSearchCtx` without rewriting or allocating gigabytes.
+    let edit_out = AstEditTool::new()
+        .execute(
+            make_invocation(
+                AST_EDIT_TOOL_ID,
+                json!({
+                    "ops": [{ "pat": "{ $$$BODY }", "out": "{ /* rewritten */ }" }],
+                    "path": "nested/file_0.rs",
+                    "dry_run": false
+                }),
+                1,
+            ),
+            make_ctx(broker.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(edit_out.is_error);
+    assert_eq!(edit_out.details_json["applied"], false);
+    assert!(
+        edit_out.details_json["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("materialized match and capture bytes"))
+    );
+    assert_eq!(ws.read_file("nested/file_0.rs"), nested);
+
+    drop(broker);
+}
+
+/// Recording proxy tracking every `fs_read` path and requested `max_bytes` so tests prove
+/// unauthorized extensions and oversized files are never read through the broker.
+struct ReadRecordingProxy {
+    inner: Arc<ConfinedFsCapBroker>,
+    reads: std::sync::Mutex<Vec<(String, u32)>>,
+}
+
+#[async_trait]
+impl HostCapProxy for ReadRecordingProxy {
+    async fn fs_read(&self, req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        self.reads
+            .lock()
+            .unwrap()
+            .push((req.relative_path.as_str().to_owned(), req.max_bytes));
+        self.inner.fs_read(req).await
+    }
+
+    async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        self.inner.fs_list(req).await
+    }
+
+    async fn fs_write(&self, req: HostFsWriteRequest) -> Result<HostFsWriteResponse, SdkError> {
+        self.inner.fs_write(req).await
+    }
+
+    async fn fs_stat(&self, req: HostFsStatRequest) -> Result<HostFsStatResponse, SdkError> {
+        self.inner.fs_stat(req).await
+    }
+
+    async fn fs_glob(&self, req: HostFsGlobRequest) -> Result<HostFsGlobResponse, SdkError> {
+        self.inner.fs_glob(req).await
+    }
+}
+
+#[tokio::test]
+async fn confined_and_brokered_discovery_enforces_extension_and_read_byte_grants() {
+    let ws = TempWorkspace::new("grant-read-constraints");
+    ws.write_file("src/allowed_small.rs", "fn ok() { probe(1); }\n");
+    ws.write_file(
+        "src/allowed_large.rs",
+        &format!("fn big() {{ probe(2); }}\n// {}\n", "x".repeat(300)),
+    );
+    ws.write_file("src/disallowed.ts", "function bad() { probe(3); }\n");
+
+    let broker = build_broker(&ws.root, false, 1);
+    let safe_dir = Arc::new(SafeDir::open(&ws.root).unwrap());
+    let handle = ResourceHandleId::new("workspace").unwrap();
+    let restricted_grants = vec![CapabilitySpec::FsRead {
+        root_handle: handle.clone(),
+        subpath: Some(RelativeResourcePath::parse("src").unwrap()),
+        constraints: FsConstraints {
+            max_read_bytes: Some(128),
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: vec![".rs".to_owned()],
+        },
+    }];
+
+    let grep_tools = [
+        AstGrepTool::new().with_direct_confined_root(handle.clone(), safe_dir.clone()),
+        AstGrepTool::new(),
+    ];
+
+    for tool in &grep_tools {
+        let recorder = Arc::new(ReadRecordingProxy {
+            inner: broker.clone(),
+            reads: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut dir_inv = make_invocation(
+            AST_GREP_TOOL_ID,
+            json!({ "pat": "probe($X)", "path": "src" }),
+            1,
+        );
+        dir_inv.granted_capabilities.clone_from(&restricted_grants);
+
+        let out = tool
+            .execute(dir_inv, make_ctx(recorder.clone()))
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert_eq!(out.details_json["match_count"], 1);
+        assert_eq!(
+            out.details_json["matches"][0]["path"],
+            "src/allowed_small.rs"
+        );
+
+        let reads = recorder.reads.lock().unwrap().clone();
+        assert!(
+            reads
+                .iter()
+                .all(|(path, max_bytes)| path == "src/allowed_small.rs" && *max_bytes <= 128),
+            "disallowed extensions or oversized files must never be read and chunk size must honor max_read_bytes: {reads:?}"
+        );
+
+        // Explicit single-file targets violating `allowed_extensions` or `max_read_bytes` fail closed.
+        for denied_path in ["src/disallowed.ts", "src/allowed_large.rs"] {
+            let mut file_inv = make_invocation(
+                AST_GREP_TOOL_ID,
+                json!({ "pat": "probe($X)", "path": denied_path }),
+                1,
+            );
+            file_inv.granted_capabilities.clone_from(&restricted_grants);
+            let err = tool
+                .execute(file_inv, make_ctx(recorder.clone()))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "expected CapabilityDenied for `{denied_path}`, got {err:?}"
+            );
+        }
+    }
+
+    // Minimal `ReadListOnlyProxy` (BFS fallback and `with_confined_root` fallback) enforces the
+    // exact same per-file extension and byte constraints.
+    let minimal_proxy: Arc<dyn HostCapProxy> = Arc::new(ReadListOnlyProxy {
+        inner: broker.clone(),
+    });
+    for tool in [
+        AstGrepTool::new(),
+        AstGrepTool::new().with_confined_root(handle.clone(), safe_dir.clone()),
+    ] {
+        let mut dir_inv = make_invocation(
+            AST_GREP_TOOL_ID,
+            json!({ "pat": "probe($X)", "path": "src" }),
+            1,
+        );
+        dir_inv.granted_capabilities.clone_from(&restricted_grants);
+        let out = tool
+            .execute(dir_inv, make_ctx(minimal_proxy.clone()))
+            .await
+            .unwrap();
+        assert_eq!(out.details_json["match_count"], 1);
+        assert_eq!(
+            out.details_json["matches"][0]["path"],
+            "src/allowed_small.rs"
+        );
+    }
+
+    // Dry-run `ast_edit` under the same restricted `FsRead`-only grant previews only allowed files.
+    let confined_edit = AstEditTool::new().with_direct_confined_root(handle, safe_dir);
+    let mut dry_inv = make_invocation(
+        AST_EDIT_TOOL_ID,
+        json!({
+            "ops": [{ "pat": "probe($X)", "out": "done($X)" }],
+            "path": "src",
+            "dry_run": true
+        }),
+        1,
+    );
+    dry_inv.granted_capabilities.clone_from(&restricted_grants);
+    let dry_out = confined_edit
+        .execute(dry_inv, make_ctx(broker.clone()))
+        .await
+        .unwrap();
+    assert!(!dry_out.is_error);
+    assert_eq!(dry_out.details_json["files_touched"], 1);
+    assert_eq!(
+        dry_out.details_json["files"][0]["path"],
+        "src/allowed_small.rs"
+    );
+
+    drop(confined_edit);
+    drop(grep_tools);
+    drop(minimal_proxy);
+    drop(broker);
+}
+
+#[tokio::test]
+async fn ast_edit_apply_enforces_fs_write_grants_subpath_and_max_write_bytes() {
+    let ws = TempWorkspace::new("grant-write-constraints");
+    let orig_ok = "fn ok() { old_fn(1); }\n";
+    let orig_grow = "fn grow() { old_fn(2); }\n";
+    let orig_locked = "fn locked() { old_fn(3); }\n";
+    let orig_ts = "function skip() { old_fn(4); }\n";
+
+    let broker = build_broker(&ws.root, true, 1);
+    let safe_dir = Arc::new(SafeDir::open(&ws.root).unwrap());
+    let handle = ResourceHandleId::new("workspace").unwrap();
+
+    let edit_tools = [
+        AstEditTool::new().with_direct_confined_root(handle.clone(), safe_dir),
+        AstEditTool::new(),
+    ];
+
+    for tool in &edit_tools {
+        ws.write_file("src/writable/ok.rs", orig_ok);
+        ws.write_file("src/writable/grow.rs", orig_grow);
+        ws.write_file("src/readonly/locked.rs", orig_locked);
+        ws.write_file("src/writable/skip.ts", orig_ts);
+
+        // Non-dry-run edit with read-only grants (no `FsWrite`) fails closed.
+        let read_only_grants = vec![CapabilitySpec::FsRead {
+            root_handle: handle.clone(),
+            subpath: Some(RelativeResourcePath::parse("src").unwrap()),
+            constraints: FsConstraints {
+                max_read_bytes: Some(MAX_AST_FILE_BYTES as u64),
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        }];
+        let mut no_write_inv = make_invocation(
+            AST_EDIT_TOOL_ID,
+            json!({
+                "ops": [{ "pat": "old_fn($X)", "out": "new_fn($X)" }],
+                "path": "src",
+                "dry_run": false
+            }),
+            1,
+        );
+        no_write_inv.granted_capabilities = read_only_grants;
+        let err = tool
+            .execute(no_write_inv, make_ctx(broker.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SdkError::CapabilityDenied(_)));
+        assert_eq!(ws.read_file("src/writable/ok.rs"), orig_ok);
+
+        // Scoped `FsWrite` (`src/writable`) + extension-restricted `FsRead` (`.rs`) rejects
+        // outside targets and rewrites ONLY authorized `.rs` files beneath `src/writable`.
+        let scoped_grants = vec![
+            CapabilitySpec::FsRead {
+                root_handle: handle.clone(),
+                subpath: Some(RelativeResourcePath::parse("src").unwrap()),
+                constraints: FsConstraints {
+                    max_read_bytes: Some(MAX_AST_FILE_BYTES as u64),
+                    allow_list_dir: true,
+                    allow_subdirectories: true,
+                    allowed_extensions: vec![".rs".to_owned()],
+                },
+            },
+            CapabilitySpec::FsWrite {
+                root_handle: handle.clone(),
+                subpath: Some(RelativeResourcePath::parse("src/writable").unwrap()),
+                max_write_bytes: Some(128),
+            },
+        ];
+
+        for denied_scope in ["src/readonly", "src/readonly/locked.rs"] {
+            let mut denied_inv = make_invocation(
+                AST_EDIT_TOOL_ID,
+                json!({
+                    "ops": [{ "pat": "old_fn($X)", "out": "new_fn($X)" }],
+                    "path": denied_scope,
+                    "dry_run": false
+                }),
+                1,
+            );
+            denied_inv.granted_capabilities.clone_from(&scoped_grants);
+            let denied_err = tool
+                .execute(denied_inv, make_ctx(broker.clone()))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(denied_err, SdkError::CapabilityDenied(_)),
+                "expected CapabilityDenied for write scope `{denied_scope}`, got {denied_err:?}"
+            );
+        }
+
+        // Rewritten output exceeding `max_write_bytes` fails closed during staging before any write.
+        let mut over_cap_inv = make_invocation(
+            AST_EDIT_TOOL_ID,
+            json!({
+                "ops": [{
+                    "pat": "old_fn($X)",
+                    "out": format!("expanded_call(\"{}\", $X)", "a".repeat(140))
+                }],
+                "path": "src/writable",
+                "dry_run": false
+            }),
+            1,
+        );
+        over_cap_inv.granted_capabilities.clone_from(&scoped_grants);
+        let over_cap_err = tool
+            .execute(over_cap_inv, make_ctx(broker.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(over_cap_err, SdkError::CapabilityDenied(_)));
+        assert_eq!(ws.read_file("src/writable/ok.rs"), orig_ok);
+        assert_eq!(ws.read_file("src/writable/grow.rs"), orig_grow);
+
+        // Directory-wide edit on `src` writes only `.rs` files inside `src/writable` within
+        // `max_write_bytes`, leaving `src/readonly/locked.rs` and `src/writable/skip.ts` intact.
+        let mut allowed_inv = make_invocation(
+            AST_EDIT_TOOL_ID,
+            json!({
+                "ops": [{ "pat": "old_fn($X)", "out": "new_fn($X)" }],
+                "path": "src",
+                "dry_run": false
+            }),
+            1,
+        );
+        allowed_inv.granted_capabilities = scoped_grants;
+        let out = tool
+            .execute(allowed_inv, make_ctx(broker.clone()))
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert_eq!(out.details_json["applied"], true);
+        assert_eq!(out.details_json["files_touched"], 2);
+        assert_eq!(
+            ws.read_file("src/writable/ok.rs"),
+            "fn ok() { new_fn(1); }\n"
+        );
+        assert_eq!(
+            ws.read_file("src/writable/grow.rs"),
+            "fn grow() { new_fn(2); }\n"
+        );
+        assert_eq!(ws.read_file("src/readonly/locked.rs"), orig_locked);
+        assert_eq!(ws.read_file("src/writable/skip.ts"), orig_ts);
+    }
+
+    drop(edit_tools);
+    drop(broker);
+}
+
+#[tokio::test]
+async fn slash_only_globs_fail_consistently_across_brokered_and_confined_modes() {
+    let ws = TempWorkspace::new("slash-only-globs");
+    ws.write_file("src/lib.rs", "fn demo() { hit(1); }\n");
+
+    let broker = build_broker(&ws.root, true, 1);
+    let safe_dir = Arc::new(SafeDir::open(&ws.root).unwrap());
+    let handle = ResourceHandleId::new("workspace").unwrap();
+
+    let grep_tools = [
+        AstGrepTool::new(),
+        AstGrepTool::new().with_direct_confined_root(handle.clone(), safe_dir.clone()),
+    ];
+    let edit_tools = [
+        AstEditTool::new(),
+        AstEditTool::new().with_direct_confined_root(handle, safe_dir),
+    ];
+
+    let invalid_filter_cases = [
+        json!({ "exclude": ["/"] }),
+        json!({ "exclude": ["./"] }),
+        json!({ "glob": "!/" }),
+        json!({ "glob": "/" }),
+        json!({ "glob": "///" }),
+        json!({ "glob": "./" }),
+    ];
+
+    for extra in &invalid_filter_cases {
+        for tool in &grep_tools {
+            let mut args = json!({ "pat": "hit($X)", "path": "." });
+            if let (Some(dst), Some(src)) = (args.as_object_mut(), extra.as_object()) {
+                for (key, val) in src {
+                    dst.insert(key.clone(), val.clone());
+                }
+            }
+            let err = tool
+                .execute(
+                    make_invocation(AST_GREP_TOOL_ID, args, 1),
+                    make_ctx(broker.clone()),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SdkError::InvalidArgument(_)),
+                "expected InvalidArgument in ast_grep for {extra}, got {err:?}"
+            );
+        }
+
+        for tool in &edit_tools {
+            let mut args = json!({
+                "ops": [{ "pat": "hit($X)", "out": "miss($X)" }],
+                "path": ".",
+                "dry_run": true
+            });
+            if let (Some(dst), Some(src)) = (args.as_object_mut(), extra.as_object()) {
+                for (key, val) in src {
+                    dst.insert(key.clone(), val.clone());
+                }
+            }
+            let err = tool
+                .execute(
+                    make_invocation(AST_EDIT_TOOL_ID, args, 1),
+                    make_ctx(broker.clone()),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SdkError::InvalidArgument(_)),
+                "expected InvalidArgument in ast_edit for {extra}, got {err:?}"
+            );
+        }
+    }
+
+    drop(edit_tools);
+    drop(grep_tools);
     drop(broker);
 }
