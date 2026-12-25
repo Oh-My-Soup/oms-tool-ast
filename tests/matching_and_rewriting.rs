@@ -2,9 +2,12 @@
 //! C/C++/Java, JSON/TOML, metavariable captures, identity constraints, rewrites, overlaps,
 //! and explicit resource bounds (`CS-37`, `CS-53`, `CS-84`).
 
+use std::collections::BTreeMap;
+
 use oms_tool_ast::{
-    AstError, CompiledPattern, Language, MAX_NESTING_DEPTH, MAX_PATTERN_BYTES, MetaVarName,
-    RewriteOptions, RewriteRule, find_in_source, rewrite_source, unified_diff,
+    AstError, CompiledPattern, Language, MAX_AST_FILE_BYTES, MAX_NESTING_DEPTH, MAX_PATTERN_BYTES,
+    MAX_REPLACEMENT_BYTES, MetaVarName, ReplacementTemplate, RewriteOptions, RewriteRule,
+    find_in_source, parse_source_tree, rewrite_source, unified_diff,
 };
 
 fn mv(name: &str) -> MetaVarName {
@@ -629,4 +632,285 @@ fn comparison_operators_with_spaces_are_not_confused_with_generic_angle_brackets
             .map(String::as_str),
         Some("c > d")
     );
+}
+
+#[test]
+fn replacement_template_and_rewrite_enforce_output_byte_bounds_against_amplification() {
+    let pat = CompiledPattern::compile("fn wrap() { $$$BODY }", Language::Rust).unwrap();
+    let repeated_template = "$$$BODY".repeat(1_000);
+    assert!(repeated_template.len() <= MAX_PATTERN_BYTES);
+    let template = ReplacementTemplate::compile(&repeated_template, &pat).unwrap();
+
+    let mut captures = BTreeMap::new();
+    captures.insert(mv("BODY"), "let x = 1;\n".repeat(1_000));
+    let render_err = template.render(&captures).unwrap_err();
+    assert!(matches!(render_err, AstError::LimitExceeded { .. }));
+
+    // Custom tight bound rejects before allocating even for modest outputs.
+    let bounded_err = template.render_bounded(&captures, 128).unwrap_err();
+    assert!(matches!(bounded_err, AstError::LimitExceeded { .. }));
+    assert_eq!(MAX_REPLACEMENT_BYTES, MAX_AST_FILE_BYTES);
+
+    // Rewritten file size growth exceeding `max_output_bytes` fails closed in `rewrite_source`.
+    let source = "fn run() { x(); x(); x(); x(); }\n";
+    let expanding_out = format!("call(\"{}\")", "a".repeat(256));
+    let rule = RewriteRule::compile("x()", &expanding_out, Language::Rust).unwrap();
+    let rewrite_err = rewrite_source(
+        "grow.rs",
+        source,
+        Language::Rust,
+        &[rule],
+        RewriteOptions {
+            max_output_bytes: 512,
+            ..RewriteOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(rewrite_err, AstError::LimitExceeded { .. }));
+}
+
+#[test]
+fn repeated_metavariable_respects_leading_and_trailing_expression_boundaries() {
+    let rust_source = r"
+fn checks(a: i32, b: i32, arr: &[i32], s: &str, opt: Option<i32>) -> Option<bool> {
+    let f1 = a == a + 1;
+    let f2 = a == a.len();
+    let f3 = a == a[0];
+    let f4 = a == a();
+    let f5 = 1 + a == a;
+    let f6 = 2 * a == a;
+    let f7 = !a == a;
+    let f8 = -a == a;
+    let f9 = opt == opt?;
+    let f10 = arr.len() == arr.len().saturating_add(1);
+    let t1 = if a == a { true } else { false };
+    let t2 = a == a && b == b;
+    let t3 = a + 1 == a + 1;
+    let t4 = s.len() == s.len();
+    let t5 = match a { v if v == v => 1, _ => 0 };
+    Some(f1 || f2 || f3 || f4 || f5 || f6 || f7 || f8 || f9 || f10 || t1 || t2 || t3 || t4 || t5 > 0)
+}
+";
+    let rule = RewriteRule::compile("$A == $A", "true", Language::Rust).unwrap();
+    let report = rewrite_source(
+        "checks.rs",
+        rust_source,
+        Language::Rust,
+        &[rule],
+        RewriteOptions::default(),
+    )
+    .unwrap();
+
+    // Every false-positive expression must remain completely intact!
+    assert!(report.rewritten.contains("let f1 = a == a + 1;"));
+    assert!(report.rewritten.contains("let f2 = a == a.len();"));
+    assert!(report.rewritten.contains("let f3 = a == a[0];"));
+    assert!(report.rewritten.contains("let f4 = a == a();"));
+    assert!(report.rewritten.contains("let f5 = 1 + a == a;"));
+    assert!(report.rewritten.contains("let f6 = 2 * a == a;"));
+    assert!(report.rewritten.contains("let f7 = !a == a;"));
+    assert!(report.rewritten.contains("let f8 = -a == a;"));
+    assert!(report.rewritten.contains("let f9 = opt == opt?;"));
+    assert!(
+        report
+            .rewritten
+            .contains("let f10 = arr.len() == arr.len().saturating_add(1);")
+    );
+
+    // Every true self-comparison must be rewritten cleanly!
+    assert!(
+        report
+            .rewritten
+            .contains("let t1 = if true { true } else { false };")
+    );
+    assert!(report.rewritten.contains("let t2 = true && true;"));
+    assert!(report.rewritten.contains("let t3 = true;"));
+    assert!(report.rewritten.contains("let t4 = true;"));
+    assert!(
+        report
+            .rewritten
+            .contains("let t5 = match a { v if true => 1, _ => 0 };")
+    );
+    assert_eq!(report.replacements.len(), 6);
+
+    // Non-Rust ternary condition (`a == a ? 1 : 2`) must still match cleanly.
+    let ts_rule = RewriteRule::compile("$A == $A", "true", Language::TypeScript).unwrap();
+    let ts_report = rewrite_source(
+        "ternary.ts",
+        "const r = a == a ? 1 : 2;\nconst bad = a == a + 1 ? 1 : 2;\n",
+        Language::TypeScript,
+        &[ts_rule],
+        RewriteOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        ts_report.rewritten,
+        "const r = true ? 1 : 2;\nconst bad = a == a + 1 ? 1 : 2;\n"
+    );
+}
+
+#[test]
+fn rust_turbofish_postfix_receiver_captures_full_chain_without_corrupting_rewrite() {
+    let source = r"
+fn parse_values(x: &str, a: i32, b: i32, c: i32) -> Result<i32, Error> {
+    let n = x.parse::<i32>().unwrap();
+    let v = x.parse::<Vec<i32>>().unwrap();
+    let first = Vec::<i32>::new().first().unwrap();
+    let chained = x.parse::<i32>()?.unwrap();
+    let combined = opt.and(other).unwrap();
+    if a > (b + c).unwrap() {
+        return Ok(n + first + chained + combined + v.len() as i32);
+    }
+    Ok(0)
+}
+";
+    let rule = RewriteRule::compile("$OBJ.unwrap()", "expect_ok($OBJ)", Language::Rust).unwrap();
+    let report = rewrite_source(
+        "turbofish.rs",
+        source,
+        Language::Rust,
+        &[rule],
+        RewriteOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(report.replacements.len(), 6);
+    assert!(
+        report
+            .rewritten
+            .contains("let n = expect_ok(x.parse::<i32>());")
+    );
+    assert!(
+        report
+            .rewritten
+            .contains("let v = expect_ok(x.parse::<Vec<i32>>());")
+    );
+    assert!(
+        report
+            .rewritten
+            .contains("let first = expect_ok(Vec::<i32>::new().first());")
+    );
+    assert!(
+        report
+            .rewritten
+            .contains("let chained = expect_ok(x.parse::<i32>()?);")
+    );
+    assert!(
+        report
+            .rewritten
+            .contains("let combined = expect_ok(opt.and(other));")
+    );
+    assert!(report.rewritten.contains("if a > expect_ok((b + c)) {"));
+    assert!(
+        !report.rewritten.contains("expect_ok(())"),
+        "turbofish receiver must never degrade into `expect_ok(())`"
+    );
+}
+
+#[test]
+fn matcher_step_budget_exhaustion_reports_limit_and_aborts_rewrite_fail_closed() {
+    // 180 repetitions of `x` with 4 variadic wildcards before an absent anchor exhausts
+    // `MAX_MATCH_STEPS_PER_FILE` (200,000) in a few milliseconds.
+    let source = format!("fn f() {{ {}; }}\n", "x ".repeat(180));
+    let pat =
+        CompiledPattern::compile("$$$A x $$$B x $$$C x $$$D never_here", Language::Rust).unwrap();
+    let search_report = find_in_source(&source, Language::Rust, &pat, 50).unwrap();
+    assert!(search_report.steps_exhausted);
+    assert!(search_report.limit_reached);
+    assert!(
+        search_report
+            .warnings
+            .iter()
+            .any(|warn| warn.contains("matcher step budget")),
+        "expected step-budget warning, got {:?}",
+        search_report.warnings
+    );
+
+    let rule = RewriteRule::compile(
+        "$$$A x $$$B x $$$C x $$$D never_here",
+        "replaced",
+        Language::Rust,
+    )
+    .unwrap();
+    let rewrite_err = rewrite_source(
+        "budget.rs",
+        &source,
+        Language::Rust,
+        &[rule],
+        RewriteOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(rewrite_err, AstError::LimitExceeded { .. }));
+}
+
+#[test]
+fn unified_diff_omits_phantom_trailing_blank_line_for_newline_terminated_files() {
+    let old_lf = "line1\nold();\nline3\n";
+    let new_lf = "line1\nnew();\nline3\n";
+    let diff = unified_diff("demo.rs", old_lf, new_lf);
+    assert_eq!(
+        diff,
+        "--- a/demo.rs\n+++ b/demo.rs\n@@ -1,3 +1,3 @@\n line1\n-old();\n+new();\n line3\n"
+    );
+
+    let old_crlf = "line1\r\nold();\r\nline3\r\n";
+    let new_crlf = "line1\r\nnew();\r\nline3\r\n";
+    let crlf_diff = unified_diff("demo.rs", old_crlf, new_crlf);
+    assert_eq!(crlf_diff, diff);
+}
+
+#[test]
+fn cpp_digit_separators_and_same_line_jsx_closing_tags_lex_without_parse_errors() {
+    let cpp_source = r"
+int compute() {
+    int thousand = 1'000'000;
+    int hex = 0xFF'AA'01;
+    int bin = 0b1010'0101;
+    double flt = 3.14'15e+1'0;
+    return old_call(1'000) + thousand + hex + bin + static_cast<int>(flt);
+}
+";
+    let cpp_tree = parse_source_tree(cpp_source, Language::Cpp).unwrap();
+    assert!(
+        !cpp_tree.has_errors(),
+        "C++14 digit separators must not produce lex errors: {:?}",
+        cpp_tree.diagnostics
+    );
+    let cpp_rule = RewriteRule::compile("old_call($VAL)", "new_call($VAL)", Language::Cpp).unwrap();
+    let cpp_report = rewrite_source(
+        "math.cpp",
+        cpp_source,
+        Language::Cpp,
+        &[cpp_rule],
+        RewriteOptions {
+            fail_on_parse_error: true,
+            ..RewriteOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cpp_report.replacements.len(), 1);
+    assert!(cpp_report.rewritten.contains("new_call(1'000)"));
+
+    let tsx_source = r"
+export function View() {
+    const pattern = /foo(bar\/baz/gi;
+    const frag = <>hello</><>world</>;
+    return <div></div><span></span>;
+}
+";
+    let tsx_tree = parse_source_tree(tsx_source, Language::TypeScript).unwrap();
+    assert!(
+        !tsx_tree.has_errors(),
+        "same-line JSX tags and regex literals must parse cleanly: {:?}",
+        tsx_tree.diagnostics
+    );
+    let span_pat = CompiledPattern::compile("<span></span>", Language::TypeScript).unwrap();
+    let span_hits = find_in_source(tsx_source, Language::TypeScript, &span_pat, 10).unwrap();
+    assert_eq!(span_hits.matches.len(), 1);
+    assert_eq!(span_hits.matches[0].text, "<span></span>");
+
+    let div_pat = CompiledPattern::compile("<div></div>", Language::TypeScript).unwrap();
+    let div_hits = find_in_source(tsx_source, Language::TypeScript, &div_pat, 10).unwrap();
+    assert_eq!(div_hits.matches.len(), 1);
+    assert_eq!(div_hits.matches[0].text, "<div></div>");
 }
