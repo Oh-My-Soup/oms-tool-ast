@@ -33,13 +33,8 @@ pub(super) async fn discover_via_confined_dir(
     safe_dir: &SafeDir,
 ) -> Result<DiscoveryOutcome, SdkError> {
     let has_grants = !invocation.granted_capabilities.is_empty();
-    let can_glob_dir = !has_grants
-        || authorize_fs_glob(
-            &invocation.granted_capabilities,
-            req.root_handle,
-            scope,
-            true,
-        );
+    let can_glob_dir =
+        !has_grants || authorize_fs_glob(&invocation.granted_capabilities, req.root_handle, scope);
     let can_list_dir =
         !has_grants || authorize_fs_list(&invocation.granted_capabilities, req.root_handle, scope);
     let can_traverse_dir = can_glob_dir || can_list_dir;
