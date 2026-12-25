@@ -109,6 +109,12 @@ async fn read_bytes_via_broker(
                     relative_path.as_str()
                 )));
             }
+            Err(ref err) if !strict_missing && is_symlink_or_non_regular_error(err) => {
+                return Ok(BrokerBytesRead::Skipped(format!(
+                    "{}: skipped symlink or non-regular entry during traversal",
+                    relative_path.as_str()
+                )));
+            }
             Err(err) => return Err(err),
         };
 
@@ -332,6 +338,20 @@ pub(crate) fn format_rollback_suffix(rolled_back: usize, rollback_errors: &[Stri
             rollback_errors.len(),
             rollback_errors.join("; ")
         )
+    }
+}
+
+fn is_symlink_or_non_regular_error(err: &SdkError) -> bool {
+    match err {
+        SdkError::CapabilityDenied(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("symlink") || lower.contains("magiclink") || lower.contains("reparse")
+        }
+        SdkError::InvalidArgument(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("expected regular file") || lower.contains("not a regular file")
+        }
+        _ => false,
     }
 }
 

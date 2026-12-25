@@ -7,6 +7,15 @@ use crate::{
     tree::TokenNode,
 };
 
+/// Precedence assigned to unary prefix operators (tighter than binary ops, looser than postfix).
+const UNARY_PREFIX_PREC: u8 = 16;
+
+/// Precedence assigned to postfix anchors (`.`, `?.`, `::`, `->`, `()`, `[]`).
+const POSTFIX_ANCHOR_PREC: u8 = 20;
+
+/// Precedence assigned to assignment operators.
+const ASSIGN_ANCHOR_PREC: u8 = 1;
+
 pub(super) const fn is_single_meta_node(node: &TokenNode) -> bool {
     matches!(
         node,
@@ -28,7 +37,12 @@ pub(super) fn is_member_separator(node: &TokenNode) -> bool {
     )
 }
 
-pub(super) fn is_mid_postfix_chain(prev: &TokenNode, curr: &TokenNode, language: Language) -> bool {
+pub(super) fn is_mid_postfix_chain(
+    prev: &TokenNode,
+    curr: &TokenNode,
+    prev_closed_generic: bool,
+    language: Language,
+) -> bool {
     if is_member_separator(prev) {
         return true;
     }
@@ -39,6 +53,9 @@ pub(super) fn is_mid_postfix_chain(prev: &TokenNode, curr: &TokenNode, language:
             ..
         }
     ) {
+        if prev_closed_generic {
+            return true;
+        }
         return match prev {
             TokenNode::Group { .. } => true,
             TokenNode::Atom(Token {
@@ -50,32 +67,122 @@ pub(super) fn is_mid_postfix_chain(prev: &TokenNode, curr: &TokenNode, language:
                 kind: TokenKind::Ident,
                 text,
                 ..
-            }) => !language.is_statement_keyword(text) && !is_expr_prefix_keyword(text),
+            }) => !language.is_statement_keyword(text) && !is_expr_prefix_keyword(text, language),
             TokenNode::Atom(_) => false,
         };
     }
     false
 }
 
-fn is_expr_prefix_keyword(ident: &str) -> bool {
+/// Returns `true` when `curr` is a `+`, `-`, `*`, or `&` immediately following a complete value
+/// (meaning it is a binary operator rather than a unary prefix operator).
+pub(super) fn is_binary_op_after_value(prev: &TokenNode, curr: &TokenNode) -> bool {
+    is_value_ending_node(prev)
+        && matches!(
+            curr,
+            TokenNode::Atom(Token {
+                kind: TokenKind::Punct,
+                text,
+                ..
+            }) if matches!(text.as_str(), "+" | "-" | "*" | "&")
+        )
+}
+
+/// Effective precedence `(prec, is_right_assoc)` of the anchor immediately following a leading
+/// `$VAR` pattern node, used to avoid starting a match in the middle of a higher-precedence
+/// expression (e.g. matching `a == a` inside `1 + a == a`).
+pub(super) fn leading_anchor_precedence(
+    next_pat: Option<&TokenNode>,
+    language: Language,
+) -> Option<(u8, bool)> {
+    let anchor = next_pat?;
+    if is_postfix_anchor(anchor) {
+        return Some((POSTFIX_ANCHOR_PREC, false));
+    }
+    if let Some(prec) = binary_operator_precedence(anchor, language) {
+        return Some((prec, is_right_assoc_binary(anchor)));
+    }
+    if is_assignment_punct(anchor) {
+        return Some((ASSIGN_ANCHOR_PREC, true));
+    }
+    None
+}
+
+/// Effective operator precedence of `nodes[prev_idx]` when deciding whether `nodes[prev_idx + 1]`
+/// is bound more tightly on its left than by a pattern's anchor on its right.
+pub(super) fn preceding_operator_precedence(
+    nodes: &[TokenNode],
+    prev_idx: usize,
+    prev_closed_generic: bool,
+    language: Language,
+) -> Option<u8> {
+    if prev_closed_generic {
+        return None;
+    }
+    let prev = nodes.get(prev_idx)?;
+    match prev {
+        TokenNode::Atom(Token {
+            kind: TokenKind::Punct,
+            text,
+            ..
+        }) => match text.as_str() {
+            "!" | "~" | "++" | "--" => Some(UNARY_PREFIX_PREC),
+            "+" | "-" | "*" | "&" => {
+                let prev_prev = prev_idx.checked_sub(1).and_then(|idx| nodes.get(idx));
+                if prev_prev.is_some_and(is_value_ending_node) {
+                    binary_operator_precedence(prev, language)
+                } else {
+                    Some(UNARY_PREFIX_PREC)
+                }
+            }
+            _ => binary_operator_precedence(prev, language),
+        },
+        TokenNode::Atom(Token {
+            kind: TokenKind::Ident,
+            text,
+            ..
+        }) => match (language, text.as_str()) {
+            (
+                Language::TypeScript | Language::JavaScript,
+                "typeof" | "void" | "delete" | "new" | "await",
+            )
+            | (Language::Cpp, "new" | "delete")
+            | (Language::Java, "new")
+            | (Language::Python, "await")
+            | (Language::Rust, "ref" | "mut") => Some(UNARY_PREFIX_PREC),
+            (Language::Python, "not") => Some(4),
+            _ => binary_operator_precedence(prev, language),
+        },
+        TokenNode::Atom(_) | TokenNode::Group { .. } => None,
+    }
+}
+
+fn is_right_assoc_binary(node: &TokenNode) -> bool {
     matches!(
-        ident,
-        "in" | "of"
-            | "is"
-            | "not"
-            | "and"
-            | "or"
-            | "await"
-            | "yield"
-            | "new"
-            | "typeof"
-            | "delete"
-            | "void"
-            | "as"
-            | "ref"
-            | "mut"
-            | "move"
+        node,
+        TokenNode::Atom(Token {
+            kind: TokenKind::Punct,
+            text,
+            ..
+        }) if text == "**"
     )
+}
+
+fn is_expr_prefix_keyword(ident: &str, language: Language) -> bool {
+    match language {
+        Language::Rust => matches!(ident, "in" | "as" | "ref" | "mut" | "move"),
+        Language::TypeScript | Language::JavaScript => matches!(
+            ident,
+            "in" | "of" | "await" | "yield" | "new" | "typeof" | "delete" | "void" | "as"
+        ),
+        Language::Python => matches!(
+            ident,
+            "in" | "is" | "not" | "and" | "or" | "await" | "yield"
+        ),
+        Language::Cpp => matches!(ident, "new" | "delete" | "co_await" | "co_yield"),
+        Language::Java => matches!(ident, "new" | "instanceof"),
+        Language::Go | Language::CLang | Language::Json | Language::Toml => false,
+    }
 }
 
 pub(super) fn is_hard_barrier_atom(node: &TokenNode) -> bool {
@@ -175,8 +282,8 @@ pub(super) fn is_value_ending_node(node: &TokenNode) -> bool {
     )
 }
 
-pub(super) fn is_expression_continuation_start(node: &TokenNode) -> bool {
-    if is_postfix_continuation(node) || binary_operator_precedence(node).is_some() {
+pub(super) fn is_expression_continuation_start(node: &TokenNode, language: Language) -> bool {
+    if is_postfix_continuation(node) || binary_operator_precedence(node, language).is_some() {
         return true;
     }
     matches!(
@@ -196,6 +303,42 @@ pub(super) fn is_expression_continuation_start(node: &TokenNode) -> bool {
     )
 }
 
+/// Returns `true` when `curr` terminates a trailing expression at `angle_depth == 0`
+/// (e.g. Python/case/ternary `:`, Rust match-arm `=>`, or non-Rust ternary `?` after a binary
+/// operator).
+pub(super) fn is_trailing_expr_terminator(
+    curr: &TokenNode,
+    prev_op_prec: Option<u8>,
+    ternary_depth: usize,
+    language: Language,
+) -> bool {
+    let TokenNode::Atom(Token {
+        kind: TokenKind::Punct,
+        text,
+        ..
+    }) = curr
+    else {
+        return false;
+    };
+    match text.as_str() {
+        ":" => ternary_depth == 0,
+        "=>" => prev_op_prec.is_some() || matches!(language, Language::Rust),
+        "?" => prev_op_prec.is_some() && !matches!(language, Language::Rust),
+        _ => false,
+    }
+}
+
+pub(super) const fn supports_ternary_question(language: Language) -> bool {
+    matches!(
+        language,
+        Language::TypeScript
+            | Language::JavaScript
+            | Language::CLang
+            | Language::Cpp
+            | Language::Java
+    )
+}
+
 pub(super) fn is_assignment_punct(node: &TokenNode) -> bool {
     matches!(
         node,
@@ -211,34 +354,40 @@ pub(super) fn is_assignment_punct(node: &TokenNode) -> bool {
     )
 }
 
-pub(super) fn binary_operator_precedence(node: &TokenNode) -> Option<u8> {
+pub(super) fn binary_operator_precedence(node: &TokenNode, language: Language) -> Option<u8> {
+    let rust_python_go = matches!(language, Language::Rust | Language::Python | Language::Go);
     match node {
         TokenNode::Atom(Token {
             kind: TokenKind::Punct,
             text,
             ..
         }) => match text.as_str() {
+            ".." | "..=" => Some(1),
             "||" | "??" => Some(2),
             "&&" => Some(3),
-            "|" => Some(4),
-            "^" => Some(5),
-            "&" => Some(6),
+            "|" => Some(if rust_python_go { 8 } else { 4 }),
+            "^" => Some(if rust_python_go { 9 } else { 5 }),
+            "&" => Some(if rust_python_go { 10 } else { 6 }),
+            "&^" => Some(10),
             "==" | "!=" | "===" | "!==" => Some(7),
-            "<" | "<=" | ">" | ">=" | "<=>" => Some(8),
-            "<<" | ">>" | ">>>" => Some(9),
-            "+" | "-" => Some(10),
-            "*" | "/" | "%" | "//" => Some(11),
-            "**" => Some(12),
+            "<" | "<=" | ">" | ">=" | "<=>" => Some(if rust_python_go { 7 } else { 8 }),
+            "<<" | ">>" | ">>>" => Some(if rust_python_go { 11 } else { 9 }),
+            "+" | "-" => Some(if rust_python_go { 12 } else { 10 }),
+            "*" | "/" | "%" | "//" => Some(if rust_python_go { 13 } else { 11 }),
+            "**" => Some(if rust_python_go { 14 } else { 12 }),
             _ => None,
         },
         TokenNode::Atom(Token {
             kind: TokenKind::Ident,
             text,
             ..
-        }) => match text.as_str() {
-            "or" => Some(2),
-            "and" => Some(3),
-            "in" | "is" => Some(8),
+        }) => match (language, text.as_str()) {
+            (Language::Python, "or") => Some(2),
+            (Language::Python, "and") => Some(3),
+            (Language::Python, "in" | "is") => Some(7),
+            (Language::TypeScript | Language::JavaScript, "in" | "instanceof")
+            | (Language::Java, "instanceof") => Some(8),
+            (Language::Rust | Language::TypeScript, "as") => Some(15),
             _ => None,
         },
         _ => None,
@@ -270,7 +419,10 @@ pub(super) fn is_valid_single_span(span: &[TokenNode], language: Language) -> bo
                 return false;
             }
         }
-        angle_depth = update_generic_angle_depth(span, idx, angle_depth);
+        let Some(next_depth) = step_generic_angle_depth(span, idx, angle_depth) else {
+            return false;
+        };
+        angle_depth = next_depth;
     }
     angle_depth == 0
 }
@@ -280,12 +432,36 @@ pub(super) fn is_valid_leading_span(
     next_pat: Option<&TokenNode>,
     language: Language,
 ) -> bool {
-    if !is_valid_single_span(span, language) {
+    if span.is_empty() {
         return false;
     }
-    // Never end a leading expression on a dangling operator/separator (e.g. `foo.` before `.bar`).
+    let mut angle_depth: usize = 0;
+    let mut last_closed_generic = false;
+    for (idx, node) in span.iter().enumerate() {
+        if angle_depth == 0 {
+            if is_hard_barrier_atom(node) {
+                return false;
+            }
+            if is_statement_keyword_node(node, language) {
+                return false;
+            }
+        }
+        let Some(next_depth) = step_generic_angle_depth(span, idx, angle_depth) else {
+            return false;
+        };
+        last_closed_generic = angle_depth > 0 && next_depth == 0;
+        angle_depth = next_depth;
+    }
+    if angle_depth != 0 {
+        return false;
+    }
+
+    // Never end a leading expression on a dangling operator/separator (e.g. `foo.` before `.bar`),
+    // while permitting a closing generic `>` / `>>` (e.g. `Vec<i32>` before `::new()`).
     if let Some(last) = span.last() {
-        if is_member_separator(last) || binary_operator_precedence(last).is_some() {
+        if is_member_separator(last)
+            || (!last_closed_generic && binary_operator_precedence(last, language).is_some())
+        {
             return false;
         }
     }
@@ -299,54 +475,89 @@ pub(super) fn is_valid_leading_span(
     true
 }
 
+/// Precompute which indices in `nodes` close a balanced generic `<...>` argument list.
+pub(super) fn compute_generic_closer_flags(nodes: &[TokenNode]) -> Vec<bool> {
+    let mut flags = vec![false; nodes.len()];
+    let mut angle_depth: usize = 0;
+    for idx in 0..nodes.len() {
+        let next_depth = step_generic_angle_depth(nodes, idx, angle_depth).unwrap_or(0);
+        if angle_depth > 0 && next_depth == 0 {
+            if let Some(slot) = flags.get_mut(idx) {
+                *slot = true;
+            }
+        }
+        angle_depth = next_depth;
+    }
+    flags
+}
+
 /// Update tracked generic angle-bracket depth `<...>` across `nodes[idx]`.
 ///
-/// Only opens a generic `<` when immediately attached (no whitespace) to a preceding identifier
-/// or `::` and a matching `>` exists before any `;` or logical operator — cleanly distinguishing
-/// `Result<i32, String>` and `foo::<A, B>(1)` from binary comparison `a < b, c > d`.
-pub(super) fn update_generic_angle_depth(
+/// Returns `None` when a multi-close token (`>>` or `>>>`) closes more brackets than were opened
+/// within the current span (e.g. starting inside `::<Vec<i32>>` at `Vec` where `>>` closes both
+/// `Vec<` and the outer `::<`).
+pub(super) fn step_generic_angle_depth(
     nodes: &[TokenNode],
     idx: usize,
     current_depth: usize,
-) -> usize {
+) -> Option<usize> {
     let Some(TokenNode::Atom(tok)) = nodes.get(idx) else {
-        return current_depth;
+        return Some(current_depth);
     };
     if tok.kind != TokenKind::Punct {
-        return current_depth;
+        return Some(current_depth);
     }
     match tok.text.as_str() {
         "<" => {
             if current_depth > 0 || looks_like_generic_open(nodes, idx) {
-                current_depth.saturating_add(1)
+                Some(current_depth.saturating_add(1))
             } else {
-                0
+                Some(0)
             }
         }
-        ">" => current_depth.saturating_sub(1),
-        ">>" => current_depth.saturating_sub(2),
-        ">>>" => current_depth.saturating_sub(3),
-        _ => current_depth,
+        ">" => Some(current_depth.saturating_sub(1)),
+        ">>" => {
+            if current_depth == 0 {
+                Some(0)
+            } else {
+                current_depth.checked_sub(2)
+            }
+        }
+        ">>>" => {
+            if current_depth == 0 {
+                Some(0)
+            } else {
+                current_depth.checked_sub(3)
+            }
+        }
+        _ => Some(current_depth),
     }
 }
 
-fn looks_like_generic_open(nodes: &[TokenNode], open_idx: usize) -> bool {
+pub(super) fn looks_like_generic_open(nodes: &[TokenNode], open_idx: usize) -> bool {
     let Some(open_node) = nodes.get(open_idx) else {
         return false;
     };
+    if !matches!(
+        open_node,
+        TokenNode::Atom(Token {
+            kind: TokenKind::Punct,
+            text,
+            ..
+        }) if text == "<"
+    ) {
+        return false;
+    }
     let Some(prev_idx) = open_idx.checked_sub(1) else {
         return false;
     };
     let Some(TokenNode::Atom(prev_tok)) = nodes.get(prev_idx) else {
         return false;
     };
-    // Require immediate attachment (`Result<`, `foo::<`) to avoid confusing `a < b, c > d`.
-    if prev_tok.span.end != open_node.span().start {
-        return false;
-    }
-    let valid_prefix = prev_tok.kind == TokenKind::Ident
-        || (prev_tok.kind == TokenKind::Punct && prev_tok.text == "::");
-    if !valid_prefix {
+    let is_turbofish_prefix = prev_tok.kind == TokenKind::Punct && prev_tok.text == "::";
+    let is_attached_ident =
+        prev_tok.kind == TokenKind::Ident && prev_tok.span.end == open_node.span().start;
+    if !is_turbofish_prefix && !is_attached_ident {
         return false;
     }
 

@@ -1,7 +1,7 @@
 //! Structural AST rewrite staging, overlap detection, metavariable substitution, and compact
 //! unified diff generation.
 
-use std::{collections::BTreeSet, fmt::Write as _};
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -9,9 +9,10 @@ use crate::{
     error::AstError,
     language::Language,
     line_index::{ByteSpan, SourceSpan},
-    matcher::find_in_source,
+    matcher::{MAX_MATCH_STEPS_PER_FILE, find_in_source},
     pattern::{CompiledPattern, ReplacementTemplate},
     tree::parse_source_tree,
+    workspace::MAX_AST_FILE_BYTES,
 };
 
 /// Context lines rendered around each changed hunk in unified diffs.
@@ -19,6 +20,10 @@ const DIFF_CONTEXT_LINES: usize = 3;
 
 /// Maximum LCS dynamic-programming cell budget before falling back to linear diff (`CS-37`).
 const MAX_DIFF_LCS_CELLS: usize = 1_000_000;
+
+/// Maximum cumulative candidate replacement bytes accumulated while staging a single file
+/// across multiple rules (`CS-37`).
+const MAX_CANDIDATE_REPLACEMENT_BYTES: usize = MAX_AST_FILE_BYTES * 4;
 
 /// Compiled structural rewrite rule pairing a [`CompiledPattern`] with its validated
 /// [`ReplacementTemplate`].
@@ -48,6 +53,9 @@ impl RewriteRule {
 pub struct RewriteOptions {
     /// Maximum replacements permitted in this rewrite pass (`CS-37`).
     pub max_replacements: usize,
+    /// Maximum UTF-8 byte length permitted for the rewritten file output (capped at
+    /// [`MAX_AST_FILE_BYTES`], `CS-37`).
+    pub max_output_bytes: usize,
     /// When `true`, drop matches that overlap an already-accepted replacement instead of failing
     /// with [`AstError::OverlappingEdits`].
     pub skip_overlaps: bool,
@@ -60,6 +68,7 @@ impl Default for RewriteOptions {
     fn default() -> Self {
         Self {
             max_replacements: 1_000,
+            max_output_bytes: MAX_AST_FILE_BYTES,
             skip_overlaps: false,
             fail_on_parse_error: false,
         }
@@ -121,26 +130,40 @@ pub fn rewrite_source(
         });
     }
 
+    let max_output_bytes = options.max_output_bytes.min(MAX_AST_FILE_BYTES);
+    let candidate_bytes_cap = max_output_bytes
+        .saturating_mul(4)
+        .min(MAX_CANDIDATE_REPLACEMENT_BYTES);
     let mut candidates: Vec<Replacement> = Vec::new();
-    let mut seen_exact: BTreeSet<(usize, usize, String)> = BTreeSet::new();
+    let mut candidate_bytes: usize = 0;
     let mut limit_reached = false;
 
     for rule in rules {
         let search_cap = options.max_replacements.saturating_add(1);
         let found = find_in_source(source, language, &rule.pattern, search_cap)?;
+        if found.steps_exhausted {
+            return Err(AstError::LimitExceeded {
+                reason: format!(
+                    "{path_label}: matcher step budget ({MAX_MATCH_STEPS_PER_FILE}) exhausted; aborted rewrite to prevent partial edit"
+                ),
+            });
+        }
         if found.limit_reached {
             limit_reached = true;
         }
         for matched in found.matches {
-            let after = rule.template.render(&matched.captures)?;
-            let key = (
-                matched.span.bytes.start,
-                matched.span.bytes.end,
-                after.clone(),
-            );
-            if !seen_exact.insert(key) {
-                continue;
-            }
+            let after = rule
+                .template
+                .render_bounded(&matched.captures, max_output_bytes)?;
+            candidate_bytes = candidate_bytes
+                .checked_add(after.len())
+                .and_then(|acc| acc.checked_add(matched.text.len()))
+                .filter(|&total| total <= candidate_bytes_cap)
+                .ok_or_else(|| AstError::LimitExceeded {
+                    reason: format!(
+                        "{path_label}: staged replacement bytes exceeded budget of {candidate_bytes_cap} bytes"
+                    ),
+                })?;
             candidates.push(Replacement {
                 span: matched.span,
                 before: matched.text,
@@ -157,10 +180,23 @@ pub fn rewrite_source(
             .then_with(|| left.span.bytes.end.cmp(&right.span.bytes.end))
     });
 
-    let mut accepted: Vec<Replacement> = Vec::with_capacity(candidates.len());
+    // Collapse identical replacements at the exact same span while preserving first-rule order.
+    let mut deduped: Vec<Replacement> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let is_exact_dup = deduped
+            .iter()
+            .rev()
+            .take_while(|prev| prev.span.bytes == candidate.span.bytes)
+            .any(|prev| prev.after == candidate.after);
+        if !is_exact_dup {
+            deduped.push(candidate);
+        }
+    }
+
+    let mut accepted: Vec<Replacement> = Vec::with_capacity(deduped.len());
     let mut prev_span: Option<ByteSpan> = None;
 
-    for candidate in candidates {
+    for candidate in deduped {
         if let Some(prev) = prev_span {
             if candidate.span.bytes.start < prev.end {
                 if options.skip_overlaps {
@@ -183,7 +219,8 @@ pub fn rewrite_source(
         accepted.push(candidate);
     }
 
-    let rewritten = apply_non_overlapping_replacements(source, &accepted)?;
+    let rewritten =
+        apply_non_overlapping_replacements(path_label, source, &accepted, max_output_bytes)?;
     Ok(RewriteSourceReport {
         replacements: accepted,
         rewritten,
@@ -193,19 +230,22 @@ pub fn rewrite_source(
 }
 
 fn apply_non_overlapping_replacements(
+    path_label: &str,
     source: &str,
     replacements: &[Replacement],
+    max_output_bytes: usize,
 ) -> Result<String, AstError> {
     if replacements.is_empty() {
         return Ok(source.to_owned());
     }
-    let mut output = String::with_capacity(source.len());
-    let mut cursor: usize = 0;
 
+    // Pre-compute final byte size with checked arithmetic before allocating (`CS-36`, `CS-37`).
+    let mut final_len: usize = 0;
+    let mut probe_cursor: usize = 0;
     for replacement in replacements {
         let start = replacement.span.bytes.start;
         let end = replacement.span.bytes.end;
-        if start < cursor
+        if start < probe_cursor
             || end > source.len()
             || !source.is_char_boundary(start)
             || !source.is_char_boundary(end)
@@ -214,6 +254,34 @@ fn apply_non_overlapping_replacements(
                 reason: format!("computed replacement range {start}..{end} is out of bounds"),
             });
         }
+        let prefix_len = start.saturating_sub(probe_cursor);
+        final_len = final_len
+            .checked_add(prefix_len)
+            .and_then(|acc| acc.checked_add(replacement.after.len()))
+            .filter(|&len| len <= max_output_bytes)
+            .ok_or_else(|| AstError::LimitExceeded {
+                reason: format!(
+                    "{path_label}: rewritten file size exceeds maximum of {max_output_bytes} bytes"
+                ),
+            })?;
+        probe_cursor = end;
+    }
+    let tail_len = source.len().saturating_sub(probe_cursor);
+    final_len = final_len
+        .checked_add(tail_len)
+        .filter(|&len| len <= max_output_bytes)
+        .ok_or_else(|| AstError::LimitExceeded {
+            reason: format!(
+                "{path_label}: rewritten file size exceeds maximum of {max_output_bytes} bytes"
+            ),
+        })?;
+
+    let mut output = String::with_capacity(final_len);
+    let mut cursor: usize = 0;
+
+    for replacement in replacements {
+        let start = replacement.span.bytes.start;
+        let end = replacement.span.bytes.end;
         if let Some(prefix) = source.get(cursor..start) {
             output.push_str(prefix);
         }
@@ -327,9 +395,7 @@ fn push_fmt(out: &mut String, args: std::fmt::Arguments<'_>) {
 }
 
 fn split_diff_lines(text: &str) -> Vec<&str> {
-    text.split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .collect()
+    text.lines().collect()
 }
 
 fn compute_diff_ops<'line>(old: &[&'line str], new: &[&'line str]) -> Vec<DiffOp<'line>> {

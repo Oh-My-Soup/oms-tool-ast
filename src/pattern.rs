@@ -13,10 +13,14 @@ use crate::{
     language::Language,
     lexer::{Token, TokenKind},
     tree::{TokenNode, parse_pattern_tree},
+    workspace::MAX_AST_FILE_BYTES,
 };
 
 /// Maximum UTF-8 byte length accepted for a single AST pattern or replacement template (`CS-37`).
 pub const MAX_PATTERN_BYTES: usize = 8 * 1024;
+
+/// Maximum UTF-8 byte length permitted for a single rendered replacement (`CS-37`).
+pub const MAX_REPLACEMENT_BYTES: usize = MAX_AST_FILE_BYTES;
 
 /// Maximum UTF-8 byte length accepted for a single metavariable identifier (`CS-37`).
 pub const MAX_METAVAR_NAME_LEN: usize = 64;
@@ -346,9 +350,43 @@ impl ReplacementTemplate {
         &self.raw
     }
 
-    /// Render the replacement string using `captures`.
+    /// Render the replacement string using `captures`, enforcing [`MAX_REPLACEMENT_BYTES`] before
+    /// allocating to prevent template memory amplification (`CS-37`).
     pub fn render(&self, captures: &BTreeMap<MetaVarName, String>) -> Result<String, AstError> {
-        let mut out = String::with_capacity(self.raw.len());
+        self.render_bounded(captures, MAX_REPLACEMENT_BYTES)
+    }
+
+    /// Render the replacement string using `captures`, failing closed with
+    /// [`AstError::LimitExceeded`] before allocating if the rendered byte length would exceed
+    /// `max_bytes` (`CS-36`, `CS-37`).
+    pub fn render_bounded(
+        &self,
+        captures: &BTreeMap<MetaVarName, String>,
+        max_bytes: usize,
+    ) -> Result<String, AstError> {
+        let mut total_bytes: usize = 0;
+        for segment in &self.segments {
+            let segment_len = match segment {
+                TemplateSegment::Literal(lit) => lit.len(),
+                TemplateSegment::SingleVar(name) => {
+                    let value = captures
+                        .get(name)
+                        .ok_or_else(|| AstError::InvalidTemplate {
+                            reason: format!("missing capture for `${name}` during substitution"),
+                        })?;
+                    value.len()
+                }
+                TemplateSegment::MultiVar(name) => captures.get(name).map_or(0, String::len),
+            };
+            total_bytes = total_bytes
+                .checked_add(segment_len)
+                .filter(|&len| len <= max_bytes)
+                .ok_or_else(|| AstError::LimitExceeded {
+                    reason: format!("rendered replacement exceeds maximum of {max_bytes} bytes"),
+                })?;
+        }
+
+        let mut out = String::with_capacity(total_bytes);
         for segment in &self.segments {
             match segment {
                 TemplateSegment::Literal(lit) => out.push_str(lit),

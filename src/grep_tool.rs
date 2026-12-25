@@ -52,14 +52,21 @@ pub const MAX_PER_FILE_MATCH_CAP: u32 = 200;
 /// Maximum matches collected across all files before pagination (`CS-37`).
 const MAX_COLLECTED_MATCHES: usize = 2_000;
 
-/// Maximum UTF-8 bytes stored for any single rendered match text snippet (`CS-37`).
+/// Maximum UTF-8 bytes stored for any single rendered match text snippet or capture (`CS-37`).
 pub const MAX_MATCH_TEXT_BYTES: usize = 4_096;
 
-/// Maximum UTF-8 bytes emitted in rendered `ast_grep` text output (`CS-37`).
+/// Maximum cumulative UTF-8 bytes rendered across all captures of a single match (`CS-37`).
+const MAX_MATCH_CAPTURES_TOTAL_BYTES: usize = 16 * 1024;
+
+/// Maximum UTF-8 bytes emitted in rendered `ast_grep` text output and mirrored `details_json`
+/// match payload (`CS-37`).
 pub const MAX_AST_GREP_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Maximum parse/traversal warnings included in a single `ast_grep` response (`CS-37`).
 const MAX_REPORTED_WARNINGS: usize = 50;
+
+/// Maximum UTF-8 bytes retained for any single warning line (`CS-37`).
+const MAX_WARNING_BYTES: usize = 512;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -352,13 +359,11 @@ impl Tool for AstGrepTool {
             Some(val) => val.min(MAX_PER_FILE_MATCH_CAP) as usize,
         };
 
-        // Pre-compile immediately when `lang` is explicit so malformed patterns fail fast before I/O.
-        let mut compiled_by_lang: BTreeMap<Language, CompiledPattern> = BTreeMap::new();
-        if let Some(lang) = language_override {
-            let compiled = CompiledPattern::compile(raw_pattern, lang)
-                .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
-            compiled_by_lang.insert(lang, compiled);
-        }
+        // Pre-compile immediately: when `lang` is explicit, fail fast on that exact language;
+        // when `lang` is omitted, compile across all supported languages so patterns valid in at
+        // least one language (e.g. Rust `#[test]` or C++ `#include <$H>`) cleanly skip incompatible
+        // languages like TOML/Python instead of aborting the workspace search.
+        let compiled_by_lang = compile_pattern_table(raw_pattern, language_override)?;
 
         let epochs = FencingEpochs::from_invocation(&invocation);
 
@@ -399,14 +404,19 @@ impl Tool for AstGrepTool {
                 break;
             }
 
-            let pattern = if let Some(existing) = compiled_by_lang.get(&candidate.language) {
-                existing
-            } else {
-                let compiled = CompiledPattern::compile(raw_pattern, candidate.language)
-                    .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
-                compiled_by_lang
-                    .entry(candidate.language)
-                    .or_insert(compiled)
+            let pattern = match compiled_by_lang.get(&candidate.language) {
+                Some(Ok(compiled)) => compiled,
+                Some(Err(reason)) => {
+                    if candidate.explicit_target && warnings.len() < MAX_REPORTED_WARNINGS {
+                        warnings.push(format!(
+                            "{}: pattern is not compatible with {} ({reason})",
+                            candidate.relative_path.as_str(),
+                            candidate.language
+                        ));
+                    }
+                    continue;
+                }
+                None => continue,
             };
 
             let text = match read_source_via_broker(
@@ -463,12 +473,6 @@ impl Tool for AstGrepTool {
             }
         }
 
-        // Validate pattern syntax even when zero files matched discovery filters.
-        if compiled_by_lang.is_empty() {
-            let _validated = CompiledPattern::compile(raw_pattern, Language::Rust)
-                .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
-        }
-
         let total_matches = collected.len();
         let page_end = skip.saturating_add(limit).min(total_matches);
         let page_slice = if skip < total_matches {
@@ -490,8 +494,13 @@ impl Tool for AstGrepTool {
             )
             .await?;
 
+        let bounded_warnings: Vec<String> = warnings
+            .iter()
+            .take(MAX_REPORTED_WARNINGS)
+            .map(|warn| truncate_utf8(warn, MAX_WARNING_BYTES))
+            .collect();
         let (rendered_text, matches_json, output_capped) =
-            render_grep_output(page_slice, skip, has_more, &warnings, total_matches);
+            render_grep_output(page_slice, skip, has_more, &bounded_warnings, total_matches);
         let limit_reached = has_more || output_capped;
 
         let mut details_json = json!({
@@ -503,7 +512,8 @@ impl Tool for AstGrepTool {
             "skip": skip,
             "limit": limit,
             "limit_reached": limit_reached,
-            "warnings": warnings,
+            "output_truncated": output_capped,
+            "warnings": bounded_warnings,
             "matches": matches_json,
         });
         if limit_reached {
@@ -522,6 +532,44 @@ impl Tool for AstGrepTool {
             artifacts: Vec::new(),
         })
     }
+}
+
+fn compile_pattern_table(
+    raw_pattern: &str,
+    language_override: Option<Language>,
+) -> Result<BTreeMap<Language, Result<CompiledPattern, String>>, SdkError> {
+    let mut table = BTreeMap::new();
+    if let Some(lang) = language_override {
+        let compiled = CompiledPattern::compile(raw_pattern, lang)
+            .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
+        table.insert(lang, Ok(compiled));
+        return Ok(table);
+    }
+
+    let mut any_ok = false;
+    let mut first_error: Option<String> = None;
+    for &lang in Language::ALL {
+        match CompiledPattern::compile(raw_pattern, lang) {
+            Ok(compiled) => {
+                any_ok = true;
+                table.insert(lang, Ok(compiled));
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if first_error.is_none() {
+                    first_error = Some(msg.clone());
+                }
+                table.insert(lang, Err(msg));
+            }
+        }
+    }
+
+    if !any_ok {
+        return Err(SdkError::InvalidArgument(
+            first_error.unwrap_or_else(|| "invalid AST pattern".to_owned()),
+        ));
+    }
+    Ok(table)
 }
 
 fn render_grep_output(
@@ -546,13 +594,29 @@ fn render_grep_output(
         return (msg, Vec::new(), false);
     }
 
+    let mut warnings_tail = String::new();
+    if !warnings.is_empty() {
+        warnings_tail.push_str("\nWarnings:\n");
+        for warn in warnings {
+            push_fmt(&mut warnings_tail, format_args!("  - {warn}\n"));
+        }
+    }
+    // Reserve space for the pagination footer and warnings so total text output never exceeds
+    // `MAX_AST_GREP_OUTPUT_BYTES` (`CS-37`).
+    let reserved_tail_bytes = warnings_tail.len().saturating_add(96);
+    let body_text_cap = MAX_AST_GREP_OUTPUT_BYTES.saturating_sub(reserved_tail_bytes);
+
     let mut out = String::new();
     let mut matches_json = Vec::with_capacity(hits.len());
+    // Reserve 2 bytes for enclosing JSON array `[]`.
+    let mut rendered_json_bytes: usize = 2;
     let mut current_path: Option<&str> = None;
     let mut output_capped = false;
 
     for hit in hits {
         let snippet = truncate_utf8(&hit.matched.text, MAX_MATCH_TEXT_BYTES);
+        let captures_obj = bounded_captures(&hit.matched.captures);
+
         let mut block = String::new();
         if current_path != Some(hit.path.as_str()) {
             if current_path.is_some() {
@@ -567,18 +631,10 @@ fn render_grep_output(
             &mut block,
             format_args!("{}:{}: {}\n", start.line, start.col, snippet),
         );
-        if !hit.matched.captures.is_empty() {
-            let meta_pairs: Vec<String> = hit
-                .matched
-                .captures
+        if !captures_obj.is_empty() {
+            let meta_pairs: Vec<String> = captures_obj
                 .iter()
-                .map(|(name, val)| {
-                    format!(
-                        "{}={}",
-                        name.as_str(),
-                        truncate_utf8(val, MAX_MATCH_TEXT_BYTES)
-                    )
-                })
+                .map(|(name, val)| format!("{name}={val}"))
                 .collect();
             push_fmt(
                 &mut block,
@@ -586,21 +642,7 @@ fn render_grep_output(
             );
         }
 
-        if out.len().saturating_add(block.len()) > MAX_AST_GREP_OUTPUT_BYTES {
-            output_capped = true;
-            break;
-        }
-        out.push_str(&block);
-        current_path = Some(hit.path.as_str());
-
-        let captures_obj: BTreeMap<String, String> = hit
-            .matched
-            .captures
-            .iter()
-            .map(|(name, val)| (name.as_str().to_owned(), val.clone()))
-            .collect();
-
-        matches_json.push(json!({
+        let match_obj = json!({
             "path": hit.path,
             "language": hit.language.canonical_name(),
             "start_line": start.line,
@@ -611,7 +653,26 @@ fn render_grep_output(
             "byte_end": hit.matched.span.bytes.end,
             "text": snippet,
             "captures": captures_obj,
-        }));
+        });
+        let sep_bytes = usize::from(!matches_json.is_empty());
+        let match_json_bytes =
+            serde_json::to_string(&match_obj).map_or(usize::MAX, |encoded| encoded.len());
+
+        if out.len().saturating_add(block.len()) > body_text_cap
+            || rendered_json_bytes
+                .saturating_add(sep_bytes)
+                .saturating_add(match_json_bytes)
+                > MAX_AST_GREP_OUTPUT_BYTES
+        {
+            output_capped = true;
+            break;
+        }
+        out.push_str(&block);
+        current_path = Some(hit.path.as_str());
+        rendered_json_bytes = rendered_json_bytes
+            .saturating_add(sep_bytes)
+            .saturating_add(match_json_bytes);
+        matches_json.push(match_obj);
     }
 
     if has_more || output_capped {
@@ -622,14 +683,23 @@ fn render_grep_output(
         );
     }
 
-    if !warnings.is_empty() {
-        out.push_str("\nWarnings:\n");
-        for warn in warnings {
-            push_fmt(&mut out, format_args!("  - {warn}\n"));
-        }
-    }
+    out.push_str(&warnings_tail);
 
     (out, matches_json, output_capped)
+}
+
+fn bounded_captures(
+    captures: &BTreeMap<crate::pattern::MetaVarName, String>,
+) -> BTreeMap<String, String> {
+    let mut remaining = MAX_MATCH_CAPTURES_TOTAL_BYTES;
+    let mut out = BTreeMap::new();
+    for (name, val) in captures {
+        let per_cap = MAX_MATCH_TEXT_BYTES.min(remaining);
+        let bounded = truncate_utf8(val, per_cap);
+        remaining = remaining.saturating_sub(bounded.len());
+        out.insert(name.as_str().to_owned(), bounded);
+    }
+    out
 }
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> String {

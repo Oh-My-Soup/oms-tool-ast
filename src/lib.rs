@@ -32,7 +32,8 @@ use std::sync::Arc;
 
 pub use edit_tool::{
     AST_EDIT_TOOL_ID, AstEditTool, DEFAULT_MAX_EDIT_FILES, DEFAULT_MAX_REPLACEMENTS,
-    MAX_AST_EDIT_OUTPUT_BYTES, MAX_EDIT_FILES_CAP, MAX_REPLACEMENTS_CAP, MAX_REWRITE_OPS,
+    MAX_AST_EDIT_OUTPUT_BYTES, MAX_EDIT_FILES_CAP, MAX_EDIT_SNIPPET_BYTES, MAX_REPLACEMENTS_CAP,
+    MAX_REWRITE_OPS, MAX_STAGED_EDIT_BYTES,
 };
 pub use error::AstError;
 pub use glob_filter::{GlobFilterSet, MAX_GLOB_PATTERN_BYTES, MAX_GLOB_PATTERNS_COUNT};
@@ -48,7 +49,8 @@ use oms_contracts::{ContractSlot, ResourceHandleId, TrustClass};
 use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use pattern::{
-    CompiledPattern, MAX_METAVAR_NAME_LEN, MAX_PATTERN_BYTES, MetaVarName, ReplacementTemplate,
+    CompiledPattern, MAX_METAVAR_NAME_LEN, MAX_PATTERN_BYTES, MAX_REPLACEMENT_BYTES, MetaVarName,
+    ReplacementTemplate,
 };
 pub use rewrite::{
     Replacement, RewriteOptions, RewriteRule, RewriteSourceReport, rewrite_source, unified_diff,

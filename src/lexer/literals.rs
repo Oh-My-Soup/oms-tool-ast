@@ -491,34 +491,48 @@ pub(crate) fn scan_rust_char_or_lifetime(
     (TokenKind::Punct, after_quote, None)
 }
 
-/// Scan a numeric literal (decimal, hex, binary, octal, float, underscore separators, optional
-/// type suffix) starting at `start` (pointing at an ASCII digit).
-pub(crate) fn scan_number(bytes: &[u8], start: usize) -> usize {
+/// Scan a numeric literal (decimal, hex, binary, octal, float, underscore separators, C++14/C23
+/// single-quote digit separators, and optional type suffix) starting at `start` (pointing at an
+/// ASCII digit).
+pub(crate) fn scan_number(bytes: &[u8], start: usize, language: Language) -> usize {
+    let allow_quote_sep = matches!(language, Language::Cpp | Language::CLang);
     let mut cursor = start;
 
     // Hex / binary / octal prefix: `0x`, `0b`, `0o`.
-    if bytes.get(cursor) == Some(&b'0')
-        && matches!(
-            bytes.get(cursor.saturating_add(1)),
-            Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
-        )
-    {
-        cursor = cursor.saturating_add(2);
-        while bytes
-            .get(cursor)
-            .is_some_and(|byte| byte.is_ascii_hexdigit() || *byte == b'_')
-        {
-            cursor = cursor.saturating_add(1);
+    if bytes.get(cursor) == Some(&b'0') {
+        match bytes.get(cursor.saturating_add(1)) {
+            Some(b'x' | b'X') => {
+                cursor = consume_radix_digits(
+                    bytes,
+                    cursor.saturating_add(2),
+                    allow_quote_sep,
+                    u8::is_ascii_hexdigit,
+                );
+                return consume_number_suffix(bytes, cursor);
+            }
+            Some(b'b' | b'B') => {
+                cursor = consume_radix_digits(
+                    bytes,
+                    cursor.saturating_add(2),
+                    allow_quote_sep,
+                    |byte| matches!(*byte, b'0' | b'1'),
+                );
+                return consume_number_suffix(bytes, cursor);
+            }
+            Some(b'o' | b'O') => {
+                cursor = consume_radix_digits(
+                    bytes,
+                    cursor.saturating_add(2),
+                    allow_quote_sep,
+                    |byte| matches!(*byte, b'0'..=b'7'),
+                );
+                return consume_number_suffix(bytes, cursor);
+            }
+            _ => {}
         }
-        return consume_number_suffix(bytes, cursor);
     }
 
-    while bytes
-        .get(cursor)
-        .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'_')
-    {
-        cursor = cursor.saturating_add(1);
-    }
+    cursor = consume_radix_digits(bytes, cursor, allow_quote_sep, u8::is_ascii_digit);
 
     // Decimal fraction only when `.` is followed by a digit (avoids swallowing `0..10` or `1.abs()`).
     if bytes.get(cursor) == Some(&b'.')
@@ -526,33 +540,46 @@ pub(crate) fn scan_number(bytes: &[u8], start: usize) -> usize {
             .get(cursor.saturating_add(1))
             .is_some_and(u8::is_ascii_digit)
     {
-        cursor = cursor.saturating_add(1);
-        while bytes
-            .get(cursor)
-            .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'_')
-        {
-            cursor = cursor.saturating_add(1);
-        }
+        cursor = consume_radix_digits(
+            bytes,
+            cursor.saturating_add(1),
+            allow_quote_sep,
+            u8::is_ascii_digit,
+        );
     }
 
-    // Optional exponent `e+10` / `E-3`.
+    // Optional exponent `e+10` / `E-3` (with optional C++14 digit separators like `1e+1'0`).
     if matches!(bytes.get(cursor), Some(b'e' | b'E')) {
         let mut exp_cursor = cursor.saturating_add(1);
         if matches!(bytes.get(exp_cursor), Some(b'+' | b'-')) {
             exp_cursor = exp_cursor.saturating_add(1);
         }
         if bytes.get(exp_cursor).is_some_and(u8::is_ascii_digit) {
-            cursor = exp_cursor;
-            while bytes
-                .get(cursor)
-                .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'_')
-            {
-                cursor = cursor.saturating_add(1);
-            }
+            cursor = consume_radix_digits(bytes, exp_cursor, allow_quote_sep, u8::is_ascii_digit);
         }
     }
 
     consume_number_suffix(bytes, cursor)
+}
+
+fn consume_radix_digits<F>(bytes: &[u8], start: usize, allow_quote_sep: bool, is_digit: F) -> usize
+where
+    F: Fn(&u8) -> bool,
+{
+    let mut cursor = start;
+    while let Some(byte) = bytes.get(cursor) {
+        if is_digit(byte) || *byte == b'_' {
+            cursor = cursor.saturating_add(1);
+        } else if allow_quote_sep
+            && *byte == b'\''
+            && bytes.get(cursor.saturating_add(1)).is_some_and(&is_digit)
+        {
+            cursor = cursor.saturating_add(2);
+        } else {
+            break;
+        }
+    }
+    cursor
 }
 
 fn consume_number_suffix(bytes: &[u8], start: usize) -> usize {

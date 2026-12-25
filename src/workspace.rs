@@ -1,10 +1,11 @@
 //! Confined workspace discovery, brokered bounded file reading, and transactional multi-file
 //! commits with optimistic conflict detection and reverse-order rollback (`R13`, `B3`, `CS-37`).
 
+mod confined;
 mod io;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
 
@@ -12,15 +13,13 @@ use oms_contracts::{
     CapabilityEpoch, LeaseEpoch, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
     ToolInvocation,
 };
-use oms_platform_fs_safe::{
-    DEFAULT_WALK_MAX_DEPTH, EntryKind, FsSafeError, SafeDir, WalkConfig, WalkLimitReason,
-    WalkReport, walk_confined,
-};
+use oms_platform_fs_safe::{DEFAULT_WALK_MAX_DEPTH, FsSafeError, SafeDir};
 use oms_sdk::{
     HostFsEntryKind, HostFsGlobRequest, HostFsListRequest, HostFsStatRequest, SdkError,
-    ToolExecutionContext, fs_grant::authorize_fs_glob,
+    ToolExecutionContext,
 };
 
+use self::confined::discover_via_confined_dir;
 pub(crate) use self::io::{
     BrokerTextRead, CommitError, StagedFileWrite, commit_staged_writes, format_rollback_suffix,
     read_source_via_broker,
@@ -47,9 +46,6 @@ const BROKER_LIST_PAGE_CAP: u32 = 1_024;
 
 /// Maximum directory depth for brokered `fs_list` BFS fallback (`CS-37`).
 const BROKER_LIST_MAX_DEPTH: usize = DEFAULT_WALK_MAX_DEPTH;
-
-/// Maximum top-level sibling exclusion rules synthesized for scoped local walks (`CS-37`).
-const MAX_SIBLING_EXCLUSIONS: usize = 4_096;
 
 /// Fencing epochs extracted from [`ToolInvocation::binding`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,6 +266,10 @@ async fn discover_single_scope(
                     return discover_via_confined_dir(invocation, ctx, req, scope, &local.dir)
                         .await;
                 }
+                return Err(SdkError::InvalidArgument(
+                    "`respect_gitignore: false` is not supported in brokered-only mode because HostFsGlobRequest enforces `.gitignore` rules; target a specific file via `path`, register a confined root, or omit `respect_gitignore`"
+                        .to_owned(),
+                ));
             }
 
             let glob_res = ctx
@@ -377,6 +377,7 @@ async fn discover_via_broker_list_bfs(
     queue.push_back((scope.clone(), 0));
     let mut candidates = Vec::new();
     let mut truncated = false;
+    let mut stat_supported = true;
 
     while let Some((dir_path, depth)) = queue.pop_front() {
         if ctx.cancel.is_cancelled() {
@@ -440,6 +441,33 @@ async fn discover_via_broker_list_bfs(
             else {
                 continue;
             };
+            // `fs_list` reports non-directory symlinks with `is_dir: false`; filter them out
+            // eagerly via `fs_stat` when supported (otherwise `read_source_via_broker` skips
+            // non-explicit symlinks cleanly instead of aborting the walk).
+            if stat_supported {
+                match ctx
+                    .host_caps
+                    .fs_stat(HostFsStatRequest {
+                        root_handle: req.root_handle.clone(),
+                        relative_path: child_path.clone(),
+                        lease_epoch: req.epochs.lease,
+                        policy_epoch: req.epochs.policy,
+                        capability_epoch: req.epochs.capability,
+                    })
+                    .await
+                {
+                    Ok(stat) => {
+                        if !stat.exists || stat.kind != Some(HostFsEntryKind::File) {
+                            continue;
+                        }
+                    }
+                    Err(err) if is_unsupported_op(&err, "fs_stat") => {
+                        stat_supported = false;
+                    }
+                    Err(SdkError::NotFound(_)) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
             if candidates.len() >= MAX_FILES_SCANNED {
                 truncated = true;
                 return Ok(DiscoveryOutcome {
@@ -461,283 +489,6 @@ async fn discover_via_broker_list_bfs(
         truncated,
         warnings: Vec::new(),
     })
-}
-
-/// Discover files strictly via [`oms_platform_fs_safe::walk_confined`] with `follow_symlinks: false`
-/// AFTER verifying live fencing epochs and directory grants against [`oms_sdk::HostCapProxy`].
-async fn discover_via_confined_dir(
-    invocation: &ToolInvocation,
-    ctx: &ToolExecutionContext,
-    req: &DiscoveryRequest<'_>,
-    scope: &RelativeResourcePath,
-    safe_dir: &SafeDir,
-) -> Result<DiscoveryOutcome, SdkError> {
-    if !invocation.granted_capabilities.is_empty()
-        && !authorize_fs_glob(
-            &invocation.granted_capabilities,
-            req.root_handle,
-            scope,
-            true,
-        )
-    {
-        return Err(SdkError::CapabilityDenied(format!(
-            "AST traversal under `{}` on root `{}` denied by granted capabilities",
-            scope.as_str(),
-            req.root_handle
-        )));
-    }
-
-    // Revalidate fencing epochs and root handle via broker before touching `safe_dir`.
-    let scope_list_res = ctx
-        .host_caps
-        .fs_list(HostFsListRequest {
-            root_handle: req.root_handle.clone(),
-            relative_path: scope.clone(),
-            max_entries: 1,
-            lease_epoch: req.epochs.lease,
-            policy_epoch: req.epochs.policy,
-            capability_epoch: req.epochs.capability,
-        })
-        .await;
-
-    let is_single_file = match scope_list_res {
-        Ok(_) if !scope.is_root() => {
-            let info = safe_dir
-                .stat_entry(scope.as_str())
-                .map_err(map_fs_safe_error)?;
-            match info.kind {
-                EntryKind::File => true,
-                EntryKind::Directory => false,
-                EntryKind::Symlink => {
-                    return Err(SdkError::CapabilityDenied(format!(
-                        "symlink target `{}` is blocked by workspace confinement",
-                        scope.as_str()
-                    )));
-                }
-                EntryKind::Other => {
-                    return Err(SdkError::InvalidArgument(format!(
-                        "path `{}` is neither a regular file nor a directory",
-                        scope.as_str()
-                    )));
-                }
-            }
-        }
-        Ok(_) => false,
-        Err(SdkError::InvalidArgument(_)) if !scope.is_root() => {
-            // Confirm via `stat_entry` that this is a regular file and NOT a symlink!
-            let info = safe_dir
-                .stat_entry(scope.as_str())
-                .map_err(map_fs_safe_error)?;
-            match info.kind {
-                EntryKind::File => true,
-                EntryKind::Symlink => {
-                    return Err(SdkError::CapabilityDenied(format!(
-                        "symlink target `{}` is blocked by workspace confinement",
-                        scope.as_str()
-                    )));
-                }
-                EntryKind::Directory | EntryKind::Other => {
-                    return Err(SdkError::InvalidArgument(format!(
-                        "path `{}` is not a regular file",
-                        scope.as_str()
-                    )));
-                }
-            }
-        }
-        Err(err) => return Err(err),
-    };
-
-    if is_single_file {
-        return Ok(single_file_outcome(scope, req.language_override));
-    }
-
-    let mut exclude_patterns = ancestor_sibling_exclusions(safe_dir, scope);
-    if scope.is_root() {
-        exclude_patterns.extend(req.filter_set.walk_exclude_patterns());
-    }
-
-    let report = walk_confined_authorized(
-        ctx,
-        safe_dir,
-        req.root_handle,
-        scope,
-        &exclude_patterns,
-        req.include_hidden,
-        req.respect_gitignore,
-        req.epochs,
-    )
-    .await?;
-
-    let mut candidates = Vec::new();
-    let mut truncated = report.truncated;
-
-    for entry in report.entries {
-        if entry.file_type != EntryKind::File {
-            continue;
-        }
-        if entry.byte_len > MAX_AST_FILE_BYTES as u64 {
-            continue;
-        }
-        let Some(rel_under_scope) = strip_scope_prefix(scope, &entry.rel_path) else {
-            continue;
-        };
-        if !req.filter_set.matches(rel_under_scope) {
-            continue;
-        }
-        let Some(language) = resolve_walked_file_language(&entry.rel_path, req.language_override)
-        else {
-            continue;
-        };
-        let rel_path = RelativeResourcePath::parse(&entry.rel_path).map_err(|err| {
-            SdkError::CapabilityDenied(format!(
-                "confined entry `{}` failed path validation: {err}",
-                entry.rel_path
-            ))
-        })?;
-        if candidates.len() >= MAX_FILES_SCANNED {
-            truncated = true;
-            break;
-        }
-        candidates.push(CandidateFile {
-            relative_path: rel_path,
-            language,
-            explicit_target: false,
-        });
-    }
-
-    Ok(DiscoveryOutcome {
-        candidates,
-        truncated,
-        warnings: Vec::new(),
-    })
-}
-
-/// Iterative-deepening wrapper around [`walk_confined`] authorizing every visited subdirectory
-/// via [`oms_sdk::HostCapProxy::fs_list`] before descending (`R13`, `B3`, `CS-34`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "authorized confined walk forwards explicit root, scope, filters, and fencing epochs"
-)]
-async fn walk_confined_authorized(
-    ctx: &ToolExecutionContext,
-    safe_dir: &SafeDir,
-    root_handle: &ResourceHandleId,
-    scope_dir: &RelativeResourcePath,
-    exclude_patterns: &[String],
-    include_hidden: bool,
-    respect_gitignore: bool,
-    epochs: FencingEpochs,
-) -> Result<WalkReport, SdkError> {
-    let scope_depth = if scope_dir.is_root() {
-        0
-    } else {
-        scope_dir.segments().count()
-    };
-    let mut current_max_depth = scope_depth.saturating_add(1).min(DEFAULT_WALK_MAX_DEPTH);
-    let mut authorized_dirs: BTreeSet<String> = BTreeSet::new();
-    authorized_dirs.insert(scope_dir.as_str().to_owned());
-
-    loop {
-        if ctx.cancel.is_cancelled() {
-            return Err(SdkError::Cancelled("confined walk cancelled".to_owned()));
-        }
-
-        let config = WalkConfig {
-            max_depth: current_max_depth,
-            max_entries: MAX_FILES_SCANNED.saturating_mul(2),
-            follow_symlinks: false,
-            include_hidden,
-            exclude_patterns: exclude_patterns.to_vec(),
-            respect_gitignore_names: respect_gitignore,
-        };
-        let mut report = walk_confined(safe_dir, &config).map_err(map_fs_safe_error)?;
-
-        let mut required_dirs: BTreeSet<String> = BTreeSet::new();
-        let mut frontier_dirs: BTreeSet<String> = BTreeSet::new();
-
-        for entry in &report.entries {
-            if strip_scope_prefix(scope_dir, &entry.rel_path).is_none() {
-                continue;
-            }
-            if entry.file_type == EntryKind::Directory {
-                let entry_depth = entry.rel_path.split('/').count();
-                if entry_depth >= current_max_depth {
-                    frontier_dirs.insert(entry.rel_path.clone());
-                } else if !authorized_dirs.contains(&entry.rel_path) {
-                    required_dirs.insert(entry.rel_path.clone());
-                }
-            }
-        }
-
-        authorize_dir_batch(
-            ctx,
-            root_handle,
-            &required_dirs,
-            &mut authorized_dirs,
-            epochs,
-        )
-        .await?;
-
-        let can_descend = current_max_depth < DEFAULT_WALK_MAX_DEPTH
-            && report.limit_reason == Some(WalkLimitReason::MaxDepth)
-            && !frontier_dirs.is_empty();
-
-        if !can_descend {
-            if report.limit_reason == Some(WalkLimitReason::MaxDepth)
-                && frontier_dirs.is_empty()
-                && scope_depth < DEFAULT_WALK_MAX_DEPTH
-            {
-                report.truncated = false;
-                report.limit_reason = None;
-            }
-            report.sort_by_path();
-            return Ok(report);
-        }
-
-        authorize_dir_batch(
-            ctx,
-            root_handle,
-            &frontier_dirs,
-            &mut authorized_dirs,
-            epochs,
-        )
-        .await?;
-        current_max_depth = current_max_depth.saturating_add(1);
-    }
-}
-
-async fn authorize_dir_batch(
-    ctx: &ToolExecutionContext,
-    root_handle: &ResourceHandleId,
-    dirs: &BTreeSet<String>,
-    authorized_dirs: &mut BTreeSet<String>,
-    epochs: FencingEpochs,
-) -> Result<(), SdkError> {
-    for dir_str in dirs {
-        if authorized_dirs.contains(dir_str) {
-            continue;
-        }
-        if ctx.cancel.is_cancelled() {
-            return Err(SdkError::Cancelled("confined walk cancelled".to_owned()));
-        }
-        let rel_path = RelativeResourcePath::parse(dir_str).map_err(|err| {
-            SdkError::CapabilityDenied(format!(
-                "cannot authorize confined directory `{dir_str}`: {err}"
-            ))
-        })?;
-        ctx.host_caps
-            .fs_list(HostFsListRequest {
-                root_handle: root_handle.clone(),
-                relative_path: rel_path,
-                max_entries: 1,
-                lease_epoch: epochs.lease,
-                policy_epoch: epochs.policy,
-                capability_epoch: epochs.capability,
-            })
-            .await?;
-        authorized_dirs.insert(dir_str.clone());
-    }
-    Ok(())
 }
 
 fn resolve_walked_file_language(
@@ -765,60 +516,6 @@ fn strip_scope_prefix<'path>(
     entry_rel_path
         .strip_prefix(prefix)
         .and_then(|rest| rest.strip_prefix('/'))
-}
-
-fn ancestor_sibling_exclusions(
-    safe_dir: &SafeDir,
-    scope_dir: &RelativeResourcePath,
-) -> Vec<String> {
-    if scope_dir.is_root() {
-        return Vec::new();
-    }
-    let mut exclusions = Vec::new();
-    let mut parent_rel = String::new();
-    let mut escaped_parent = String::new();
-
-    for segment in scope_dir.segments() {
-        let remaining = MAX_SIBLING_EXCLUSIONS.saturating_sub(exclusions.len());
-        if remaining == 0 {
-            break;
-        }
-        if let Ok(entries) = safe_dir.list_dir_bounded(&parent_rel, remaining) {
-            for entry in entries {
-                if entry.name == segment {
-                    continue;
-                }
-                let escaped_name = escape_glob_literal(&entry.name);
-                if escaped_parent.is_empty() {
-                    exclusions.push(format!("/{escaped_name}"));
-                } else {
-                    exclusions.push(format!("/{escaped_parent}/{escaped_name}"));
-                }
-            }
-        }
-        let escaped_seg = escape_glob_literal(segment);
-        if parent_rel.is_empty() {
-            parent_rel.push_str(segment);
-            escaped_parent.push_str(&escaped_seg);
-        } else {
-            parent_rel.push('/');
-            parent_rel.push_str(segment);
-            escaped_parent.push('/');
-            escaped_parent.push_str(&escaped_seg);
-        }
-    }
-    exclusions
-}
-
-fn escape_glob_literal(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if matches!(ch, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn is_unsupported_op(error: &SdkError, op_name: &str) -> bool {

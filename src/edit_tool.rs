@@ -4,23 +4,28 @@
 //! overlap conflict detection, and two-phase atomic multi-file commits with reverse-order
 //! rollback on concurrent modification conflict or write failure (`R13`, `B3`, `CS-37`).
 
+mod render;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::{self, Write as _},
+    fmt,
     sync::Arc,
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, FsConstraints, MountMode,
-    ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
-    ToolOutput,
+    RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
+    ToolInvocation, ToolOutput,
 };
 use oms_platform_fs_safe::SafeDir;
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 use serde_json::json;
 
+use self::render::{
+    StagedFileSummary, SummaryPreviewBudget, push_fmt, render_edit_output, truncate_utf8,
+};
 use crate::{
     default_root_handle,
     error::AstError,
@@ -28,7 +33,7 @@ use crate::{
     language::{Language, SUPPORTED_LANGUAGES_LIST},
     pattern::MAX_PATTERN_BYTES,
     resolve_root_handle,
-    rewrite::{Replacement, RewriteOptions, RewriteRule, rewrite_source, unified_diff},
+    rewrite::{RewriteOptions, RewriteRule, rewrite_source, unified_diff},
     workspace::{
         BrokerTextRead, CommitError, ConfinedRootMode, DiscoveryRequest, FencingEpochs,
         MAX_AST_FILE_BYTES, RegisteredConfinedRoot, StagedFileWrite, commit_staged_writes,
@@ -54,11 +59,22 @@ pub const MAX_REPLACEMENTS_CAP: u32 = 5_000;
 /// Hard upper bound on rewrite rules (`ops`) passed in a single `ast_edit` call (`CS-37`).
 pub const MAX_REWRITE_OPS: usize = 64;
 
-/// Maximum UTF-8 bytes emitted in rendered `ast_edit` diff summary (`CS-37`).
+/// Maximum UTF-8 bytes emitted in rendered `ast_edit` diff summary and `details_json["files"]`
+/// (`CS-37`).
 pub const MAX_AST_EDIT_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Maximum cumulative original + rewritten bytes staged in memory during Phase 1 (`CS-37`).
+pub const MAX_STAGED_EDIT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum UTF-8 bytes stored for each `before`/`after` snippet in `details_json["files"]`
+/// (`CS-37`).
+pub const MAX_EDIT_SNIPPET_BYTES: usize = 4_096;
 
 /// Maximum warnings included in one `ast_edit` response (`CS-37`).
 const MAX_REPORTED_WARNINGS: usize = 50;
+
+/// Maximum UTF-8 bytes retained for a single warning string (`CS-37`).
+const MAX_WARNING_BYTES: usize = 512;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,13 +115,6 @@ struct AstEditInput {
     skip_overlaps: Option<bool>,
     #[serde(default)]
     fail_on_parse_error: Option<bool>,
-}
-
-struct StagedFileSummary {
-    path: String,
-    language: Language,
-    replacements: Vec<Replacement>,
-    diff: String,
 }
 
 /// Pure-Rust structural code rewrite tool (`ast_edit`) implementing [`oms_sdk::Tool`].
@@ -169,10 +178,14 @@ impl AstEditTool {
     }
 }
 
-fn edit_capabilities(root_handle: ResourceHandleId, dry_run: bool) -> Vec<CapabilitySpec> {
+fn edit_capabilities(
+    root_handle: ResourceHandleId,
+    subpath: Option<RelativeResourcePath>,
+    dry_run: bool,
+) -> Vec<CapabilitySpec> {
     let mut caps = vec![CapabilitySpec::FsRead {
         root_handle: root_handle.clone(),
-        subpath: None,
+        subpath: subpath.clone(),
         constraints: FsConstraints {
             max_read_bytes: Some(MAX_AST_FILE_BYTES as u64),
             allow_list_dir: true,
@@ -183,7 +196,7 @@ fn edit_capabilities(root_handle: ResourceHandleId, dry_run: bool) -> Vec<Capabi
     if !dry_run {
         caps.push(CapabilitySpec::FsWrite {
             root_handle,
-            subpath: None,
+            subpath,
             max_write_bytes: Some(MAX_AST_FILE_BYTES as u64),
         });
     }
@@ -300,7 +313,7 @@ impl Tool for AstEditTool {
             approval_severity: ApprovalSeverity::Medium,
             speculation_class: SpeculationClass::None,
             mount_mode: MountMode::TopLevel,
-            required_capabilities: edit_capabilities(root_handle, false),
+            required_capabilities: edit_capabilities(root_handle, None, false),
         }
     }
 
@@ -312,9 +325,14 @@ impl Tool for AstEditTool {
             SdkError::InvalidArgument(format!("invalid ast_edit arguments: {err}"))
         })?;
         let root_handle = resolve_root_handle(input.root_handle)?;
-        let _scopes = resolve_scope_paths(input.path.as_deref(), input.paths.as_deref())?;
+        let scopes = resolve_scope_paths(input.path.as_deref(), input.paths.as_deref())?;
+        let subpath = if scopes.len() == 1 {
+            scopes.first().filter(|path| !path.is_root()).cloned()
+        } else {
+            None
+        };
         let dry_run = input.dry_run.unwrap_or(false);
-        Ok(edit_capabilities(root_handle, dry_run))
+        Ok(edit_capabilities(root_handle, subpath, dry_run))
     }
 
     fn invocation_footprint(&self, arguments: &serde_json::Value) -> Option<ConflictFootprint> {
@@ -433,13 +451,11 @@ impl Tool for AstEditTool {
             Some(val) => val.min(MAX_REPLACEMENTS_CAP) as usize,
         };
 
-        // Pre-compile rules immediately when `lang` is explicit so bad templates fail fast.
-        let mut compiled_by_lang: BTreeMap<Language, Vec<RewriteRule>> = BTreeMap::new();
-        if let Some(lang) = language_override {
-            let rules = compile_rules_for_lang(&raw_ops, lang)
-                .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
-            compiled_by_lang.insert(lang, rules);
-        }
+        // Pre-compile rules: when `lang` is explicit, every op must compile for `lang`; when
+        // `lang` is omitted, every op must compile for at least one supported language, and each
+        // discovered file only runs the rules compatible with its language (preventing Rust
+        // `#[test]` or C++ `#include` rules from aborting on `Cargo.toml` / `.py` files).
+        let compiled_by_lang = compile_rules_table(&raw_ops, language_override)?;
 
         let epochs = FencingEpochs::from_invocation(&invocation);
         ctx.progress
@@ -466,8 +482,10 @@ impl Tool for AstEditTool {
         let mut limit_reached = discovery.truncated;
         let mut files_searched: usize = 0;
         let mut total_replacements: usize = 0;
+        let mut staged_total_bytes: usize = 0;
         let mut staged_writes: Vec<StagedFileWrite> = Vec::new();
         let mut summaries: Vec<StagedFileSummary> = Vec::new();
+        let mut preview_budget = SummaryPreviewBudget::default();
 
         // Phase 1: Read and stage every file purely in memory before performing any write.
         for candidate in discovery.candidates {
@@ -481,14 +499,19 @@ impl Tool for AstEditTool {
                 break;
             }
 
-            let rules = if let Some(existing) = compiled_by_lang.get(&candidate.language) {
-                existing
-            } else {
-                let compiled = compile_rules_for_lang(&raw_ops, candidate.language)
-                    .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
-                compiled_by_lang
-                    .entry(candidate.language)
-                    .or_insert(compiled)
+            let rules = match compiled_by_lang.get(&candidate.language) {
+                Some(Ok(rules)) if !rules.is_empty() => rules,
+                Some(Err(reason)) => {
+                    if candidate.explicit_target && warnings.len() < MAX_REPORTED_WARNINGS {
+                        warnings.push(format!(
+                            "{}: rewrite ops are not compatible with {} ({reason})",
+                            candidate.relative_path.as_str(),
+                            candidate.language
+                        ));
+                    }
+                    continue;
+                }
+                _ => continue,
             };
 
             let (text, raw_bytes) = match read_source_via_broker(
@@ -518,33 +541,22 @@ impl Tool for AstEditTool {
                 rules,
                 RewriteOptions {
                     max_replacements: remaining_replacements,
+                    max_output_bytes: MAX_AST_FILE_BYTES,
                     skip_overlaps,
                     fail_on_parse_error,
                 },
             ) {
                 Ok(report) => report,
-                Err(err @ (AstError::OverlappingEdits { .. } | AstError::ParseError { .. })) => {
-                    return Ok(ToolOutput {
-                        content_blocks: vec![ContentBlock::Text {
-                            text: err.to_string(),
-                        }],
-                        details_json: json!({
-                            "applied": false,
-                            "dry_run": dry_run,
-                            "error": err.to_string(),
-                            "files_touched": 0,
-                            "total_replacements": 0,
-                            "files_searched": files_searched,
-                        }),
-                        is_error: true,
-                        artifacts: Vec::new(),
-                    });
-                }
-                Err(AstError::LimitExceeded { reason }) => {
-                    if warnings.len() < MAX_REPORTED_WARNINGS {
-                        warnings.push(format!("{}: {reason}", candidate.relative_path.as_str()));
-                    }
-                    continue;
+                Err(
+                    err @ (AstError::OverlappingEdits { .. }
+                    | AstError::ParseError { .. }
+                    | AstError::LimitExceeded { .. }),
+                ) => {
+                    return Ok(edit_stage_error_output(
+                        dry_run,
+                        files_searched,
+                        &err.to_string(),
+                    ));
                 }
                 Err(err) => return Err(SdkError::InvalidArgument(err.to_string())),
             };
@@ -562,32 +574,62 @@ impl Tool for AstEditTool {
                 continue;
             }
 
+            // Enforce per-file write size cap (2 MiB, matching `oms-module.toml max_write_bytes`).
+            if outcome.rewritten.len() > MAX_AST_FILE_BYTES {
+                return Ok(edit_stage_error_output(
+                    dry_run,
+                    files_searched,
+                    &format!(
+                        "{}: rewritten file size {} exceeds maximum of {MAX_AST_FILE_BYTES} bytes",
+                        candidate.relative_path.as_str(),
+                        outcome.rewritten.len()
+                    ),
+                ));
+            }
+
+            // Enforce cumulative staged memory cap across files (`CS-37`).
+            let file_staged_bytes = raw_bytes.len().saturating_add(outcome.rewritten.len());
+            if staged_total_bytes
+                .checked_add(file_staged_bytes)
+                .is_none_or(|next| next > MAX_STAGED_EDIT_BYTES)
+            {
+                limit_reached = true;
+                if warnings.len() < MAX_REPORTED_WARNINGS {
+                    warnings.push(format!(
+                        "staged edit memory budget ({MAX_STAGED_EDIT_BYTES} bytes) reached before `{}`; narrow `path` or reduce `max_files`",
+                        candidate.relative_path.as_str()
+                    ));
+                }
+                break;
+            }
+            staged_total_bytes = staged_total_bytes.saturating_add(file_staged_bytes);
+
             total_replacements = total_replacements.saturating_add(outcome.replacements.len());
-            let diff = unified_diff(candidate.relative_path.as_str(), &text, &outcome.rewritten);
+            let summary = preview_budget.build_summary(
+                candidate.relative_path.as_str().to_owned(),
+                candidate.language,
+                &outcome.replacements,
+                || unified_diff(candidate.relative_path.as_str(), &text, &outcome.rewritten),
+            );
             staged_writes.push(StagedFileWrite {
                 path: candidate.relative_path.clone(),
                 original_bytes: raw_bytes,
                 new_bytes: outcome.rewritten.into_bytes(),
             });
-            summaries.push(StagedFileSummary {
-                path: candidate.relative_path.as_str().to_owned(),
-                language: candidate.language,
-                replacements: outcome.replacements,
-                diff,
-            });
+            summaries.push(summary);
         }
 
-        // Validate rules even when zero files matched discovery filters.
-        if compiled_by_lang.is_empty() {
-            let _validated = compile_rules_for_lang(&raw_ops, Language::Rust)
-                .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
-        }
+        let bounded_warnings: Vec<String> = warnings
+            .iter()
+            .take(MAX_REPORTED_WARNINGS)
+            .map(|warn| truncate_utf8(warn, MAX_WARNING_BYTES))
+            .collect();
 
         if staged_writes.is_empty() {
             let mut msg = "No replacements made.".to_owned();
-            if !warnings.is_empty() {
+            if !bounded_warnings.is_empty() {
                 msg.push_str("\nWarnings:\n");
-                for warn in &warnings {
+                for warn in &bounded_warnings {
                     push_fmt(&mut msg, format_args!("  - {warn}\n"));
                 }
             }
@@ -600,7 +642,8 @@ impl Tool for AstEditTool {
                     "total_replacements": 0,
                     "files_searched": files_searched,
                     "limit_reached": limit_reached,
-                    "warnings": warnings,
+                    "output_truncated": false,
+                    "warnings": bounded_warnings,
                     "files": [],
                 }),
                 is_error: false,
@@ -692,12 +735,12 @@ impl Tool for AstEditTool {
             .err()
             .map(|err| err.to_string());
 
-        let (rendered_text, files_json) = render_edit_output(
+        let (rendered_text, files_json, output_truncated) = render_edit_output(
             &summaries,
             applied,
             total_replacements,
             limit_reached,
-            &warnings,
+            &bounded_warnings,
         );
 
         let mut details_json = json!({
@@ -707,7 +750,8 @@ impl Tool for AstEditTool {
             "total_replacements": total_replacements,
             "files_searched": files_searched,
             "limit_reached": limit_reached,
-            "warnings": warnings,
+            "output_truncated": output_truncated,
+            "warnings": bounded_warnings,
             "files": files_json,
         });
         if let (Some(warn), Some(map)) = (progress_warning, details_json.as_object_mut()) {
@@ -725,97 +769,87 @@ impl Tool for AstEditTool {
     }
 }
 
-fn compile_rules_for_lang(
-    raw_ops: &[(String, String)],
-    language: Language,
-) -> Result<Vec<RewriteRule>, AstError> {
-    let mut rules = Vec::with_capacity(raw_ops.len());
-    for (pat, out) in raw_ops {
-        rules.push(RewriteRule::compile(pat, out, language)?);
+fn edit_stage_error_output(dry_run: bool, files_searched: usize, error_msg: &str) -> ToolOutput {
+    ToolOutput {
+        content_blocks: vec![ContentBlock::Text {
+            text: error_msg.to_owned(),
+        }],
+        details_json: json!({
+            "applied": false,
+            "dry_run": dry_run,
+            "error": error_msg,
+            "files_touched": 0,
+            "total_replacements": 0,
+            "files_searched": files_searched,
+        }),
+        is_error: true,
+        artifacts: Vec::new(),
     }
-    Ok(rules)
 }
 
-fn render_edit_output(
-    summaries: &[StagedFileSummary],
-    applied: bool,
-    total_replacements: usize,
-    limit_reached: bool,
-    warnings: &[String],
-) -> (String, Vec<serde_json::Value>) {
-    let mut out = String::new();
-    let header = if applied {
-        format!(
-            "Applied {total_replacements} replacement(s) across {} file(s).\n",
-            summaries.len()
-        )
-    } else {
-        format!(
-            "Dry-run preview: {total_replacements} replacement(s) across {} file(s) (no files written).\n",
-            summaries.len()
-        )
-    };
-    out.push_str(&header);
+fn compile_rules_table(
+    raw_ops: &[(String, String)],
+    language_override: Option<Language>,
+) -> Result<BTreeMap<Language, Result<Vec<RewriteRule>, String>>, SdkError> {
+    let mut table = BTreeMap::new();
+    if let Some(lang) = language_override {
+        let mut rules = Vec::with_capacity(raw_ops.len());
+        for (pat, out) in raw_ops {
+            rules.push(
+                RewriteRule::compile(pat, out, lang)
+                    .map_err(|err| SdkError::InvalidArgument(err.to_string()))?,
+            );
+        }
+        table.insert(lang, Ok(rules));
+        return Ok(table);
+    }
 
-    let mut files_json = Vec::with_capacity(summaries.len());
-    let mut output_capped = false;
+    let mut per_lang: BTreeMap<Language, Vec<RewriteRule>> = BTreeMap::new();
+    let mut first_lang_err: BTreeMap<Language, String> = BTreeMap::new();
 
-    for summary in summaries {
-        if !output_capped {
-            let addition_len = summary.diff.len().saturating_add(1);
-            if out.len().saturating_add(addition_len) <= MAX_AST_EDIT_OUTPUT_BYTES {
-                out.push('\n');
-                out.push_str(&summary.diff);
-            } else {
-                output_capped = true;
-                out.push_str("\n[Diff preview truncated at output byte cap]\n");
+    for (pat, out) in raw_ops {
+        let mut op_valid_somewhere = false;
+        let mut preferred_err: Option<AstError> = None;
+
+        for &lang in Language::ALL {
+            match RewriteRule::compile(pat, out, lang) {
+                Ok(rule) => {
+                    op_valid_somewhere = true;
+                    per_lang.entry(lang).or_default().push(rule);
+                }
+                Err(err) => {
+                    first_lang_err
+                        .entry(lang)
+                        .or_insert_with(|| err.to_string());
+                    let replace_pref = matches!(
+                        (&preferred_err, &err),
+                        (None, _)
+                            | (
+                                Some(AstError::InvalidPattern { .. }),
+                                AstError::InvalidTemplate { .. },
+                            )
+                    );
+                    if replace_pref {
+                        preferred_err = Some(err);
+                    }
+                }
             }
         }
 
-        let changes_json: Vec<serde_json::Value> = summary
-            .replacements
-            .iter()
-            .map(|rep| {
-                json!({
-                    "start_line": rep.span.start.line,
-                    "start_col": rep.span.start.col,
-                    "end_line": rep.span.end.line,
-                    "end_col": rep.span.end.col,
-                    "byte_start": rep.span.bytes.start,
-                    "byte_end": rep.span.bytes.end,
-                    "before": rep.before,
-                    "after": rep.after,
-                })
-            })
-            .collect();
-
-        files_json.push(json!({
-            "path": summary.path,
-            "language": summary.language.canonical_name(),
-            "replacement_count": summary.replacements.len(),
-            "diff": summary.diff,
-            "changes": changes_json,
-        }));
-    }
-
-    if limit_reached {
-        out.push_str(
-            "\nLimit reached; narrow `path` or increase `max_files`/`max_replacements`.\n",
-        );
-    }
-
-    if !warnings.is_empty() {
-        out.push_str("\nWarnings:\n");
-        for warn in warnings {
-            push_fmt(&mut out, format_args!("  - {warn}\n"));
+        if !op_valid_somewhere {
+            return Err(SdkError::InvalidArgument(preferred_err.map_or_else(
+                || "invalid rewrite op".to_owned(),
+                |err| err.to_string(),
+            )));
         }
     }
 
-    (out, files_json)
-}
-
-fn push_fmt(out: &mut String, args: fmt::Arguments<'_>) {
-    if out.write_fmt(args).is_err() {
-        // Formatting into an in-memory `String` is infallible.
+    for &lang in Language::ALL {
+        if let Some(rules) = per_lang.remove(&lang) {
+            table.insert(lang, Ok(rules));
+        } else if let Some(reason) = first_lang_err.remove(&lang) {
+            table.insert(lang, Err(reason));
+        }
     }
+    Ok(table)
 }

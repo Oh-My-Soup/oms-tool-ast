@@ -323,7 +323,11 @@ fn lex_inner(
                 continue;
             }
         }
-        if language.has_js_regex_literals() && byte == b'/' && can_precede_js_regex(tokens.last()) {
+        if language.has_js_regex_literals()
+            && byte == b'/'
+            && can_precede_js_regex(tokens.last())
+            && !looks_like_jsx_tag_slash(tokens.last(), source, cursor)
+        {
             if let Some(end) = try_scan_js_regex_literal(source, cursor) {
                 push_token(&mut tokens, source, TokenKind::String, cursor, end);
                 cursor = end;
@@ -333,7 +337,7 @@ fn lex_inner(
 
         // 6. Numbers.
         if byte.is_ascii_digit() {
-            let end = scan_number(bytes, cursor);
+            let end = scan_number(bytes, cursor, language);
             push_token(&mut tokens, source, TokenKind::Number, cursor, end);
             cursor = end;
             continue;
@@ -410,6 +414,59 @@ fn can_precede_js_regex(prev: Option<&Token>) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Detect JSX/TSX closing-tag slashes (`</div>`, `</Foo.Bar>`, `</>`) and self-closing generic
+/// tag slashes (`<Box<T> />`) so same-line JSX tags are not mis-lexed as JS regex literals.
+fn looks_like_jsx_tag_slash(prev: Option<&Token>, source: &str, slash_pos: usize) -> bool {
+    let Some(prev_tok) = prev else {
+        return false;
+    };
+    if prev_tok.kind != TokenKind::Punct {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    let after_slash = slash_pos.saturating_add(1);
+
+    // Self-closing generic JSX element: `<Box<T> />` where `prev` is `>` and `/` is immediately
+    // followed by `>` (not `/>/`).
+    if prev_tok.text == ">"
+        && bytes.get(after_slash) == Some(&b'>')
+        && bytes.get(after_slash.saturating_add(1)) != Some(&b'/')
+    {
+        return true;
+    }
+
+    // Closing JSX tag `</Tag>` / `</Foo.Bar>` / fragment `</>`: requires adjacent `</`.
+    if prev_tok.text != "<" || prev_tok.span.end != slash_pos {
+        return false;
+    }
+
+    let mut cursor = after_slash;
+    while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
+        cursor = cursor.saturating_add(1);
+    }
+    if bytes.get(cursor) == Some(&b'>') {
+        return true;
+    }
+    let Some(&first) = bytes.get(cursor) else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || matches!(first, b'_' | b'$')) {
+        return false;
+    }
+    cursor = cursor.saturating_add(1);
+    while let Some(&byte) = bytes.get(cursor) {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'-' | b'.' | b':') {
+            cursor = cursor.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
+        cursor = cursor.saturating_add(1);
+    }
+    bytes.get(cursor) == Some(&b'>')
 }
 
 fn is_ident_start(source: &str, cursor: usize, allow_dollar: bool) -> bool {

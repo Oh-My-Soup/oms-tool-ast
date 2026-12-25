@@ -9,11 +9,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use self::syntax::{
-    binary_operator_precedence, is_assignment_punct, is_disallowed_expr_start,
-    is_expression_continuation_start, is_hard_barrier_atom, is_mid_postfix_chain,
-    is_postfix_anchor, is_postfix_chain_part, is_postfix_continuation, is_single_meta_node,
-    is_statement_keyword_node, is_valid_leading_span, is_valid_single_span, is_value_ending_node,
-    node_matches_literal_anchor, update_generic_angle_depth,
+    binary_operator_precedence, compute_generic_closer_flags, is_assignment_punct,
+    is_binary_op_after_value, is_disallowed_expr_start, is_expression_continuation_start,
+    is_hard_barrier_atom, is_mid_postfix_chain, is_postfix_anchor, is_postfix_chain_part,
+    is_postfix_continuation, is_single_meta_node, is_statement_keyword_node,
+    is_trailing_expr_terminator, is_valid_leading_span, is_valid_single_span, is_value_ending_node,
+    leading_anchor_precedence, looks_like_generic_open, node_matches_literal_anchor,
+    preceding_operator_precedence, step_generic_angle_depth, supports_ternary_question,
 };
 use crate::{
     error::AstError,
@@ -43,9 +45,11 @@ pub struct AstMatch {
 pub struct SourceSearchReport {
     /// Matches ordered by `(byte_start, byte_end)`.
     pub matches: Vec<AstMatch>,
-    /// Whether `max_matches` stopped collection early.
+    /// Whether `max_matches` or [`MAX_MATCH_STEPS_PER_FILE`] stopped collection early.
     pub limit_reached: bool,
-    /// Lexer or delimiter-balance warnings observed in the source.
+    /// Whether [`MAX_MATCH_STEPS_PER_FILE`] was exhausted during backtracking search.
+    pub steps_exhausted: bool,
+    /// Lexer, delimiter-balance, or matcher-budget warnings observed in the source.
     pub warnings: Vec<String>,
 }
 
@@ -68,6 +72,7 @@ pub fn find_in_source(
         steps_remaining: MAX_MATCH_STEPS_PER_FILE,
         matches: Vec::new(),
         limit_reached: false,
+        steps_exhausted: false,
     };
 
     ctx.search_slice(&tree.nodes);
@@ -84,10 +89,19 @@ pub fn find_in_source(
         left.span.bytes == right.span.bytes && left.captures == right.captures
     });
 
+    let mut warnings = tree.diagnostics;
+    if ctx.steps_exhausted {
+        ctx.limit_reached = true;
+        warnings.push(format!(
+            "matcher step budget ({MAX_MATCH_STEPS_PER_FILE}) exhausted; search results may be incomplete"
+        ));
+    }
+
     Ok(SourceSearchReport {
         matches: ctx.matches,
         limit_reached: ctx.limit_reached,
-        warnings: tree.diagnostics,
+        steps_exhausted: ctx.steps_exhausted,
+        warnings,
     })
 }
 
@@ -100,6 +114,7 @@ struct MatchSearchCtx<'src> {
     steps_remaining: usize,
     matches: Vec<AstMatch>,
     limit_reached: bool,
+    steps_exhausted: bool,
 }
 
 type Bindings<'tree> = BTreeMap<MetaVarName, &'tree [TokenNode]>;
@@ -107,6 +122,8 @@ type Bindings<'tree> = BTreeMap<MetaVarName, &'tree [TokenNode]>;
 impl MatchSearchCtx<'_> {
     fn consume_step(&mut self) -> bool {
         if self.steps_remaining == 0 {
+            self.steps_exhausted = true;
+            self.limit_reached = true;
             return false;
         }
         self.steps_remaining = self.steps_remaining.saturating_sub(1);
@@ -114,26 +131,63 @@ impl MatchSearchCtx<'_> {
     }
 
     fn search_slice<'tree>(&mut self, nodes: &'tree [TokenNode]) {
-        if self.limit_reached || self.steps_remaining == 0 {
+        if self.limit_reached || self.steps_exhausted {
             return;
         }
 
         let leading_is_meta = self.pattern.first().is_some_and(is_single_meta_node);
+        let generic_closers = if leading_is_meta {
+            compute_generic_closer_flags(nodes)
+        } else {
+            Vec::new()
+        };
+        let leading_anchor_prec = if leading_is_meta {
+            leading_anchor_precedence(self.pattern.get(1), self.language)
+        } else {
+            None
+        };
 
         for start_idx in 0..nodes.len() {
-            if self.limit_reached || self.steps_remaining == 0 {
+            if self.limit_reached || self.steps_exhausted {
+                return;
+            }
+            if !self.consume_step() {
                 return;
             }
 
             // Never start a leading expression metavariable in the middle of a member/postfix
-            // chain (e.g. `bar` after `.`, `(1)` in `fetch(1).unwrap()`, or `[0]` in
-            // `items[0].unwrap()`).
+            // chain (e.g. `bar` after `.`, `(1)` in `fetch(1).unwrap()`, `()` in
+            // `x.parse::<i32>().unwrap()`, or `[0]` in `items[0].unwrap()`), or immediately
+            // after an operator that binds tighter on the left than the pattern anchor on the
+            // right (e.g. `a == a` inside `1 + a == a` or `!a == a`).
             if leading_is_meta && start_idx > 0 {
+                let prev_idx = start_idx.saturating_sub(1);
                 if let (Some(prev_node), Some(curr_node)) =
-                    (nodes.get(start_idx.saturating_sub(1)), nodes.get(start_idx))
+                    (nodes.get(prev_idx), nodes.get(start_idx))
                 {
-                    if is_mid_postfix_chain(prev_node, curr_node, self.language) {
+                    let prev_closed_generic =
+                        generic_closers.get(prev_idx).copied().unwrap_or(false);
+                    if is_mid_postfix_chain(
+                        prev_node,
+                        curr_node,
+                        prev_closed_generic,
+                        self.language,
+                    ) || is_binary_op_after_value(prev_node, curr_node)
+                    {
                         continue;
+                    }
+                    if let Some((anchor_prec, right_assoc)) = leading_anchor_prec {
+                        if let Some(prev_prec) = preceding_operator_precedence(
+                            nodes,
+                            prev_idx,
+                            prev_closed_generic,
+                            self.language,
+                        ) {
+                            if prev_prec > anchor_prec || (!right_assoc && prev_prec == anchor_prec)
+                            {
+                                continue;
+                            }
+                        }
                     }
                 }
             }
@@ -167,7 +221,7 @@ impl MatchSearchCtx<'_> {
 
         // Recurse into every balanced delimiter group to find nested matches.
         for node in nodes {
-            if self.limit_reached || self.steps_remaining == 0 {
+            if self.limit_reached || self.steps_exhausted {
                 return;
             }
             if let TokenNode::Group { children, .. } = node {
@@ -293,34 +347,45 @@ impl MatchSearchCtx<'_> {
         name: Option<&MetaVarName>,
         env: &mut Bindings<'tree>,
     ) -> Option<usize> {
+        let is_last_pat = pat_idx.saturating_add(1) == pat.len();
+        let next_pat = pat.get(pat_idx.saturating_add(1));
+        let prev_pat = pat_idx
+            .checked_sub(1)
+            .and_then(|prev_idx| pat.get(prev_idx));
+
         // Case 1: Already bound -> enforce structural equality with prior binding.
         if let Some(var_name) = name {
             if let Some(&bound) = env.get(var_name) {
                 let end_idx = node_idx.checked_add(bound.len())?;
                 let candidate = nodes.get(node_idx..end_idx)?;
-                if nodes_structural_eq(candidate, bound) {
-                    return self.match_sequence(
-                        nodes,
-                        end_idx,
-                        pat,
-                        pat_idx.saturating_add(1),
-                        full_slice,
-                        env,
-                    );
+                if !nodes_structural_eq(candidate, bound) {
+                    return None;
                 }
-                return None;
+                // For a trailing top-level `$VAR` (e.g. `$A == $A`), verify the RHS expression
+                // terminates at `end_idx` instead of matching a prefix of `a + 1`, `a.len()`,
+                // `a[0]`, or `a()`.
+                if !full_slice && is_last_pat {
+                    let trailing_end =
+                        self.compute_trailing_single_end(nodes, node_idx, prev_pat)?;
+                    if trailing_end != end_idx {
+                        return None;
+                    }
+                    return Some(end_idx);
+                }
+                return self.match_sequence(
+                    nodes,
+                    end_idx,
+                    pat,
+                    pat_idx.saturating_add(1),
+                    full_slice,
+                    env,
+                );
             }
         }
 
         if node_idx >= nodes.len() {
             return None;
         }
-
-        let is_last_pat = pat_idx.saturating_add(1) == pat.len();
-        let next_pat = pat.get(pat_idx.saturating_add(1));
-        let prev_pat = pat_idx
-            .checked_sub(1)
-            .and_then(|prev_idx| pat.get(prev_idx));
 
         // Case 2: Last element inside a balanced Group -> must consume remaining children.
         if full_slice && is_last_pat {
@@ -524,7 +589,8 @@ impl MatchSearchCtx<'_> {
             return None;
         }
 
-        let prev_op_prec = prev_pat.and_then(binary_operator_precedence);
+        let prev_op_prec =
+            prev_pat.and_then(|node| binary_operator_precedence(node, self.language));
 
         // If the trailing `$VAR` starts with a `{ ... }` block (e.g. `const f = () => { ... }`
         // or JSON `"deps": { ... }`), capture that block (plus any same-line postfix chain).
@@ -555,13 +621,21 @@ impl MatchSearchCtx<'_> {
 
         let mut end_idx = start_idx;
         let mut angle_depth: usize = 0;
+        let mut ternary_depth: usize = 0;
+        let has_ternary = supports_ternary_question(self.language);
 
         while let Some(curr) = nodes.get(end_idx) {
+            let opens_generic = angle_depth == 0 && looks_like_generic_open(nodes, end_idx);
             if end_idx > start_idx {
                 if angle_depth == 0 && is_hard_barrier_atom(curr) {
                     break;
                 }
                 if angle_depth == 0 && is_statement_keyword_node(curr, self.language) {
+                    break;
+                }
+                if angle_depth == 0
+                    && is_trailing_expr_terminator(curr, prev_op_prec, ternary_depth, self.language)
+                {
                     break;
                 }
                 let prev = nodes.get(end_idx.saturating_sub(1))?;
@@ -582,11 +656,13 @@ impl MatchSearchCtx<'_> {
                 }
 
                 // Respect operator precedence relative to the operator immediately preceding `$VAR`
-                // (so `$A == $B` in `x == y && z == w` stops `$B` before `&&`).
-                if angle_depth == 0 {
-                    if let (Some(bound_prec), Some(curr_prec)) =
-                        (prev_op_prec, binary_operator_precedence(curr))
-                    {
+                // (so `$A == $B` in `x == y && z == w` stops `$B` before `&&`), without breaking
+                // on generic `<...>` argument lists like `x.parse::<i32>()`.
+                if angle_depth == 0 && !opens_generic {
+                    if let (Some(bound_prec), Some(curr_prec)) = (
+                        prev_op_prec,
+                        binary_operator_precedence(curr, self.language),
+                    ) {
                         if curr_prec <= bound_prec {
                             break;
                         }
@@ -603,13 +679,28 @@ impl MatchSearchCtx<'_> {
                         .line_index
                         .has_newline_between(prev.span().end, curr.span().start)
                     && is_value_ending_node(prev)
-                    && !is_expression_continuation_start(curr)
+                    && !is_expression_continuation_start(curr, self.language)
                 {
                     break;
                 }
             }
 
-            angle_depth = update_generic_angle_depth(nodes, end_idx, angle_depth);
+            if angle_depth == 0 && has_ternary && prev_op_prec.is_none() {
+                if let TokenNode::Atom(tok) = curr {
+                    if tok.kind == TokenKind::Punct {
+                        if tok.text == "?" {
+                            ternary_depth = ternary_depth.saturating_add(1);
+                        } else if tok.text == ":" {
+                            ternary_depth = ternary_depth.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+
+            let Some(next_depth) = step_generic_angle_depth(nodes, end_idx, angle_depth) else {
+                break;
+            };
+            angle_depth = next_depth;
             end_idx = end_idx.saturating_add(1);
         }
 
@@ -632,13 +723,15 @@ impl MatchSearchCtx<'_> {
         }
 
         let postfix_only = next_pat.is_some_and(is_postfix_anchor);
-        let anchor_op_prec = next_pat.and_then(binary_operator_precedence);
+        let anchor_op_prec =
+            next_pat.and_then(|node| binary_operator_precedence(node, self.language));
         let anchor_is_assign = next_pat.is_some_and(is_assignment_punct);
 
         let mut cursor = start_idx;
         let mut angle_depth: usize = 0;
 
         while let Some(curr) = nodes.get(cursor) {
+            let opens_generic = angle_depth == 0 && looks_like_generic_open(nodes, cursor);
             if cursor > start_idx {
                 if angle_depth == 0 && is_hard_barrier_atom(curr) {
                     break;
@@ -653,25 +746,27 @@ impl MatchSearchCtx<'_> {
                         .line_index
                         .has_newline_between(prev.span().end, curr.span().start)
                     && is_value_ending_node(prev)
-                    && !is_expression_continuation_start(curr)
+                    && !is_expression_continuation_start(curr, self.language)
                 {
                     break;
                 }
 
-                if angle_depth == 0 {
+                if angle_depth == 0 && !opens_generic {
                     if postfix_only {
                         if !is_postfix_chain_part(prev, curr) {
                             break;
                         }
                     } else if anchor_is_assign {
-                        if is_assignment_punct(curr) || binary_operator_precedence(curr).is_some() {
+                        if is_assignment_punct(curr)
+                            || binary_operator_precedence(curr, self.language).is_some()
+                        {
                             break;
                         }
                     } else if let Some(bound_prec) = anchor_op_prec {
                         if is_assignment_punct(curr) {
                             break;
                         }
-                        if let Some(curr_prec) = binary_operator_precedence(curr) {
+                        if let Some(curr_prec) = binary_operator_precedence(curr, self.language) {
                             if curr_prec <= bound_prec {
                                 break;
                             }
@@ -680,7 +775,10 @@ impl MatchSearchCtx<'_> {
                 }
             }
 
-            angle_depth = update_generic_angle_depth(nodes, cursor, angle_depth);
+            let Some(next_depth) = step_generic_angle_depth(nodes, cursor, angle_depth) else {
+                break;
+            };
+            angle_depth = next_depth;
             cursor = cursor.saturating_add(1);
         }
 
@@ -711,7 +809,10 @@ impl MatchSearchCtx<'_> {
             if cursor == start_idx && is_hard_barrier_atom(curr) {
                 break;
             }
-            angle_depth = update_generic_angle_depth(nodes, cursor, angle_depth);
+            let Some(next_depth) = step_generic_angle_depth(nodes, cursor, angle_depth) else {
+                break;
+            };
+            angle_depth = next_depth;
             cursor = cursor.saturating_add(1);
         }
         cursor

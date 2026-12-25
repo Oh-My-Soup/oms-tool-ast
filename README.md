@@ -25,7 +25,7 @@ Zero C FFI and zero `unsafe`: language-aware tokenization and balanced-delimiter
 - **`#![forbid(unsafe_code)]` (`CS-15`, `CS-64`)**: Zero `unsafe` code and zero native C parser dependencies.
 - **Capability-Mediated Workspace Access (`R13`, `B3`)**: Never performs ambient `std::fs` workspace I/O. Every read, directory listing, and atomic write flows strictly through `oms_sdk::HostCapProxy` with live fencing epochs (`lease_epoch`, `policy_epoch`, `capability_epoch`), and optional local traversal runs strictly through `oms_platform_fs_safe::walk_confined` with `follow_symlinks: false`.
 - **Fail-Closed Symlink & Traversal Refusal (`CS-34`)**: Rejects `..`, absolute paths, backslashes, NUL bytes, and symlink targets both during directory walks and on direct path targeting.
-- **Bounded Resource Usage (`CS-37`)**: Hard limits on file bytes (`2 MiB`), token counts (`250,000`), delimiter nesting depth (`256`), matcher backtracking steps (`200,000`), scanned files (`5,000`), rewrite ops (`64`), and rendered output bytes (`256 KiB`).
+- **Bounded Resource Usage (`CS-37`)**: Hard limits on file bytes (`2 MiB`), rendered replacement & rewritten file bytes (`2 MiB`), cumulative staged edit memory (`32 MiB`), token counts (`250,000`), delimiter nesting depth (`256`), matcher backtracking steps (`200,000`), scanned files (`5,000`), rewrite ops (`64`), and rendered text + `details_json` output bytes (`256 KiB`).
 
 ## Development
 
