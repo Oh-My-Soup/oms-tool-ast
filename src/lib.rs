@@ -1,5 +1,5 @@
 //! `oms-tool-ast` — Pure-Rust, zero-unsafe structural AST search (`ast_grep`) and rewrite
-//! (`ast_edit`) tools for OMS v2 (`P1-23`, RFC-0001 §4.3–§4.4 Slot 3, R13).
+//! (`ast_edit`) tools for OMS v2 (RFC-0001 §4.3–§4.4 Slot 3, R13).
 //!
 //! # Security Architecture
 //! - `#![forbid(unsafe_code)]` (`CS-15`, `CS-64`), zero C FFI, pure Rust.

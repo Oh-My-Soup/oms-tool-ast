@@ -18,7 +18,7 @@ use oms_platform_fs_safe::{DEFAULT_WALK_MAX_DEPTH, FsSafeError, SafeDir};
 use oms_sdk::{
     HostFsEntryKind, HostFsGlobRequest, HostFsListRequest, HostFsStatRequest, SdkError,
     ToolExecutionContext,
-    fs_grant::{authorize_fs_glob, authorize_fs_list, authorize_fs_read},
+    fs_grant::{authorize_fs_glob, authorize_fs_list, authorize_fs_read, authorize_fs_stat},
 };
 
 use self::confined::discover_via_confined_dir;
@@ -231,17 +231,22 @@ async fn discover_single_scope(
                     scope,
                     true,
                 );
+            let can_list_dir = !has_grants
+                || authorize_fs_list(&invocation.granted_capabilities, req.root_handle, scope);
+            let can_traverse_dir = can_glob_dir || can_list_dir;
             let can_read_file = !has_grants
                 || authorize_fs_read(&invocation.granted_capabilities, req.root_handle, scope, 1);
+            let can_stat_scope = !has_grants
+                || authorize_fs_stat(&invocation.granted_capabilities, req.root_handle, scope);
 
-            if scope.is_root() && !can_glob_dir {
+            if scope.is_root() && !can_traverse_dir {
                 return Err(SdkError::CapabilityDenied(format!(
                     "AST traversal under `{}` on root `{}` denied by granted capabilities",
                     scope.as_str(),
                     req.root_handle
                 )));
             }
-            if !can_glob_dir && !can_read_file {
+            if !can_traverse_dir && !can_read_file {
                 return Err(SdkError::CapabilityDenied(format!(
                     "AST access to `{}` on root `{}` denied by granted capabilities",
                     scope.as_str(),
@@ -249,69 +254,72 @@ async fn discover_single_scope(
                 )));
             }
 
-            // Check whether explicit non-root scope is a regular file, symlink, or directory.
+            // Check whether explicit non-root scope is a regular file, symlink, or directory,
+            // calling `fs_stat` only when `authorize_fs_stat` permits probing `scope` (`CS-34`).
             if !scope.is_root() {
-                match ctx
-                    .host_caps
-                    .fs_stat(HostFsStatRequest {
-                        root_handle: req.root_handle.clone(),
-                        relative_path: scope.clone(),
-                        lease_epoch: req.epochs.lease,
-                        policy_epoch: req.epochs.policy,
-                        capability_epoch: req.epochs.capability,
-                    })
-                    .await
-                {
-                    Ok(stat) => {
-                        if !stat.exists {
-                            return Err(SdkError::NotFound(format!(
-                                "path `{}` does not exist under root `{}`",
-                                scope.as_str(),
-                                req.root_handle
-                            )));
-                        }
-                        match stat.kind {
-                            Some(HostFsEntryKind::File) => {
-                                authorize_single_file_grants(
-                                    &invocation.granted_capabilities,
-                                    req.root_handle,
-                                    scope,
-                                    stat.byte_size,
-                                    req.require_write,
-                                )?;
-                                return Ok(single_file_outcome(scope, req.language_override));
-                            }
-                            Some(HostFsEntryKind::Symlink) => {
-                                return Err(SdkError::CapabilityDenied(format!(
-                                    "symlink target `{}` is blocked by workspace confinement",
-                                    scope.as_str()
-                                )));
-                            }
-                            Some(HostFsEntryKind::Other) => {
-                                return Err(SdkError::InvalidArgument(format!(
-                                    "path `{}` is neither a regular file nor a directory",
-                                    scope.as_str()
-                                )));
-                            }
-                            Some(HostFsEntryKind::Directory) if !can_glob_dir => {
-                                return Err(SdkError::CapabilityDenied(format!(
-                                    "AST directory traversal under `{}` on root `{}` denied by granted capabilities",
+                if can_stat_scope {
+                    match ctx
+                        .host_caps
+                        .fs_stat(HostFsStatRequest {
+                            root_handle: req.root_handle.clone(),
+                            relative_path: scope.clone(),
+                            lease_epoch: req.epochs.lease,
+                            policy_epoch: req.epochs.policy,
+                            capability_epoch: req.epochs.capability,
+                        })
+                        .await
+                    {
+                        Ok(stat) => {
+                            if !stat.exists {
+                                return Err(SdkError::NotFound(format!(
+                                    "path `{}` does not exist under root `{}`",
                                     scope.as_str(),
                                     req.root_handle
                                 )));
                             }
-                            Some(HostFsEntryKind::Directory) | None => {}
+                            match stat.kind {
+                                Some(HostFsEntryKind::File) => {
+                                    authorize_single_file_grants(
+                                        &invocation.granted_capabilities,
+                                        req.root_handle,
+                                        scope,
+                                        stat.byte_size,
+                                        req.require_write,
+                                    )?;
+                                    return Ok(single_file_outcome(scope, req.language_override));
+                                }
+                                Some(HostFsEntryKind::Symlink) => {
+                                    return Err(SdkError::CapabilityDenied(format!(
+                                        "symlink target `{}` is blocked by workspace confinement",
+                                        scope.as_str()
+                                    )));
+                                }
+                                Some(HostFsEntryKind::Other) => {
+                                    return Err(SdkError::InvalidArgument(format!(
+                                        "path `{}` is neither a regular file nor a directory",
+                                        scope.as_str()
+                                    )));
+                                }
+                                Some(HostFsEntryKind::Directory) if !can_traverse_dir => {
+                                    return Err(SdkError::CapabilityDenied(format!(
+                                        "AST directory traversal under `{}` on root `{}` denied by granted capabilities",
+                                        scope.as_str(),
+                                        req.root_handle
+                                    )));
+                                }
+                                Some(HostFsEntryKind::Directory) | None => {}
+                            }
                         }
+                        Err(err) if is_unsupported_op(&err, "fs_stat") => {
+                            // Proxy lacks `fs_stat`; probe via `fs_list` / `fs_read` below.
+                        }
+                        Err(err) => return Err(err),
                     }
-                    Err(err) if is_unsupported_op(&err, "fs_stat") => {
-                        // Proxy lacks `fs_stat`; probe via `fs_list` / `fs_read` below.
-                    }
-                    Err(err) => return Err(err),
                 }
 
-                // Single-file-only grant when `fs_stat` was unavailable: avoid directory globbing
+                // Single-file-only grant when `fs_stat` was unavailable: avoid directory traversal
                 // and let brokered `fs_read` revalidate regular-file access and size caps.
-                if !can_glob_dir {
+                if !can_traverse_dir {
                     authorize_single_file_grants(
                         &invocation.granted_capabilities,
                         req.root_handle,
@@ -332,6 +340,18 @@ async fn discover_single_scope(
                     "`respect_gitignore: false` is not supported in brokered-only mode because HostFsGlobRequest enforces `.gitignore` rules; target a specific file via `path`, register a confined root, or omit `respect_gitignore`"
                         .to_owned(),
                 ));
+            }
+
+            // When `authorize_fs_glob` denies (e.g. extension-restricted or non-recursive grants)
+            // while `authorize_fs_list` permits `scope`, never call `HostCapProxy::fs_glob`; fall
+            // back directly to `authorize_fs_list`-gated confined or brokered BFS traversal.
+            if !can_glob_dir {
+                return if let Some(local) = maybe_local {
+                    discover_via_confined_dir(invocation, ctx, req, scope, &local.dir).await
+                } else {
+                    discover_via_broker_list_bfs(&invocation.granted_capabilities, ctx, req, scope)
+                        .await
+                };
             }
 
             let glob_res = ctx
@@ -522,6 +542,11 @@ async fn discover_via_broker_list_bfs(
                 continue;
             };
             if entry.is_dir {
+                if !granted_capabilities.is_empty()
+                    && !authorize_fs_list(granted_capabilities, req.root_handle, &child_path)
+                {
+                    continue;
+                }
                 if depth < BROKER_LIST_MAX_DEPTH {
                     queue.push_back((child_path, depth.saturating_add(1)));
                 } else {

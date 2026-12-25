@@ -40,11 +40,14 @@ pub(super) async fn discover_via_confined_dir(
             scope,
             true,
         );
+    let can_list_dir =
+        !has_grants || authorize_fs_list(&invocation.granted_capabilities, req.root_handle, scope);
+    let can_traverse_dir = can_glob_dir || can_list_dir;
     let can_read_file = !has_grants
         || authorize_fs_read(&invocation.granted_capabilities, req.root_handle, scope, 1);
 
     if scope.is_root() {
-        if !can_glob_dir {
+        if !can_traverse_dir {
             return Err(SdkError::CapabilityDenied(format!(
                 "AST traversal under `{}` on root `{}` denied by granted capabilities",
                 scope.as_str(),
@@ -65,7 +68,7 @@ pub(super) async fn discover_via_confined_dir(
         return walk_and_collect_confined(invocation, ctx, req, scope, safe_dir).await;
     }
 
-    if !can_glob_dir && !can_read_file {
+    if !can_traverse_dir && !can_read_file {
         return Err(SdkError::CapabilityDenied(format!(
             "AST access to `{}` on root `{}` denied by granted capabilities",
             scope.as_str(),
@@ -73,9 +76,9 @@ pub(super) async fn discover_via_confined_dir(
         )));
     }
 
-    // Single-file-only grant (`allow_list_dir: false` or `allow_subdirectories: false`): authorize
-    // via `fs_stat` (or fallback 1-byte `fs_read` probe) instead of requiring recursive glob grants.
-    if !can_glob_dir {
+    // Single-file-only grant (`allow_list_dir: false`): authorize via `fs_stat` (or fallback
+    // 1-byte `fs_read` probe) instead of requiring directory list/glob grants.
+    if !can_traverse_dir {
         return authorize_single_file_confined(invocation, ctx, req, scope, safe_dir).await;
     }
 
@@ -380,6 +383,7 @@ async fn walk_confined_authorized(
     let mut current_max_depth = scope_depth.saturating_add(1).min(DEFAULT_WALK_MAX_DEPTH);
     let mut authorized_dirs: BTreeSet<String> = BTreeSet::new();
     authorized_dirs.insert(scope_dir.as_str().to_owned());
+    let mut effective_excludes = exclude_patterns.to_vec();
 
     loop {
         if ctx.cancel.is_cancelled() {
@@ -391,7 +395,7 @@ async fn walk_confined_authorized(
             max_entries: MAX_FILES_SCANNED.saturating_mul(2),
             follow_symlinks: false,
             include_hidden,
-            exclude_patterns: exclude_patterns.to_vec(),
+            exclude_patterns: effective_excludes.clone(),
             respect_gitignore_names: respect_gitignore,
         };
         let mut report = walk_confined(safe_dir, &config).map_err(map_fs_safe_error)?;
@@ -430,13 +434,33 @@ async fn walk_confined_authorized(
         )
         .await?;
 
+        // Partition frontier subdirectories by `authorize_fs_list`: non-recursive grants
+        // (`allow_subdirectories: false`) skip unauthorized child directories instead of failing
+        // the shallow walk or descending into ungranted subtrees.
+        let mut authorized_frontier: BTreeSet<String> = BTreeSet::new();
+        let mut denied_frontier: BTreeSet<String> = BTreeSet::new();
+        for dir_str in frontier_dirs {
+            let rel_path = RelativeResourcePath::parse(&dir_str).map_err(|err| {
+                SdkError::CapabilityDenied(format!(
+                    "cannot authorize confined directory `{dir_str}`: {err}"
+                ))
+            })?;
+            if granted_capabilities.is_empty()
+                || authorize_fs_list(granted_capabilities, root_handle, &rel_path)
+            {
+                authorized_frontier.insert(dir_str);
+            } else {
+                denied_frontier.insert(dir_str);
+            }
+        }
+
         let can_descend = current_max_depth < DEFAULT_WALK_MAX_DEPTH
             && report.limit_reason == Some(WalkLimitReason::MaxDepth)
-            && !frontier_dirs.is_empty();
+            && !authorized_frontier.is_empty();
 
         if !can_descend {
             if report.limit_reason == Some(WalkLimitReason::MaxDepth)
-                && frontier_dirs.is_empty()
+                && authorized_frontier.is_empty()
                 && scope_depth < DEFAULT_WALK_MAX_DEPTH
             {
                 report.truncated = false;
@@ -446,11 +470,18 @@ async fn walk_confined_authorized(
             return Ok(report);
         }
 
+        for denied_dir in denied_frontier {
+            let escaped = format!("/{}", escape_glob_literal(&denied_dir));
+            if !effective_excludes.contains(&escaped) {
+                effective_excludes.push(escaped);
+            }
+        }
+
         authorize_dir_batch(
             granted_capabilities,
             ctx,
             root_handle,
-            &frontier_dirs,
+            &authorized_frontier,
             &mut authorized_dirs,
             epochs,
         )

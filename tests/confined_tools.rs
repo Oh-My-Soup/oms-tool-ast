@@ -2172,3 +2172,216 @@ async fn slash_only_globs_fail_consistently_across_brokered_and_confined_modes()
     drop(grep_tools);
     drop(broker);
 }
+
+/// Recording proxy capturing `fs_glob`, `fs_list`, `fs_stat`, and `fs_read` calls so tests prove
+/// `authorize_fs_glob` denials fall back cleanly to `authorize_fs_list`-gated traversal without
+/// probing disallowed extensions or subdirectories.
+struct CallRecordingProxy {
+    inner: Arc<ConfinedFsCapBroker>,
+    globs: std::sync::Mutex<Vec<String>>,
+    lists: std::sync::Mutex<Vec<String>>,
+    stats: std::sync::Mutex<Vec<String>>,
+    reads: std::sync::Mutex<Vec<String>>,
+}
+
+impl CallRecordingProxy {
+    fn new(inner: Arc<ConfinedFsCapBroker>) -> Self {
+        Self {
+            inner,
+            globs: std::sync::Mutex::new(Vec::new()),
+            lists: std::sync::Mutex::new(Vec::new()),
+            stats: std::sync::Mutex::new(Vec::new()),
+            reads: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl HostCapProxy for CallRecordingProxy {
+    async fn fs_read(&self, req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        self.reads
+            .lock()
+            .unwrap()
+            .push(req.relative_path.as_str().to_owned());
+        self.inner.fs_read(req).await
+    }
+
+    async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        self.lists
+            .lock()
+            .unwrap()
+            .push(req.relative_path.as_str().to_owned());
+        self.inner.fs_list(req).await
+    }
+
+    async fn fs_write(&self, req: HostFsWriteRequest) -> Result<HostFsWriteResponse, SdkError> {
+        self.inner.fs_write(req).await
+    }
+
+    async fn fs_stat(&self, req: HostFsStatRequest) -> Result<HostFsStatResponse, SdkError> {
+        self.stats
+            .lock()
+            .unwrap()
+            .push(req.relative_path.as_str().to_owned());
+        self.inner.fs_stat(req).await
+    }
+
+    async fn fs_glob(&self, req: HostFsGlobRequest) -> Result<HostFsGlobResponse, SdkError> {
+        self.globs
+            .lock()
+            .unwrap()
+            .push(req.relative_path.as_str().to_owned());
+        self.inner.fs_glob(req).await
+    }
+}
+
+#[tokio::test]
+async fn fs_glob_denial_falls_back_to_fs_list_without_calling_glob_for_restricted_and_shallow_grants()
+ {
+    let ws = TempWorkspace::new("glob-denial-list-fallback");
+    ws.write_file("src/top.rs", "fn top() { probe(1); }\n");
+    ws.write_file("src/secret.env", "SECRET=probe(9)\n");
+    ws.write_file("src/disallowed.ts", "function bad() { probe(2); }\n");
+    ws.write_file("src/nested/deep.rs", "fn deep() { probe(3); }\n");
+    ws.write_file("other/outside.rs", "fn out() { probe(4); }\n");
+
+    let broker = build_broker(&ws.root, false, 1);
+    let safe_dir = Arc::new(SafeDir::open(&ws.root).unwrap());
+    let handle = ResourceHandleId::new("workspace").unwrap();
+
+    let tools = [
+        AstGrepTool::new(),
+        AstGrepTool::new().with_confined_root(handle.clone(), safe_dir.clone()),
+        AstGrepTool::new().with_direct_confined_root(handle.clone(), safe_dir.clone()),
+    ];
+
+    // 1. Extension-restricted recursive grant: `authorize_fs_glob` denies, so discovery MUST fall
+    //    back to `fs_list`-gated traversal without ever invoking `HostCapProxy::fs_glob` or
+    //    statting/reading disallowed extensions.
+    let ext_grants = vec![CapabilitySpec::FsRead {
+        root_handle: handle.clone(),
+        subpath: Some(RelativeResourcePath::parse("src").unwrap()),
+        constraints: FsConstraints {
+            max_read_bytes: Some(MAX_AST_FILE_BYTES as u64),
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: vec![".rs".to_owned()],
+        },
+    }];
+
+    for tool in &tools {
+        let recorder = Arc::new(CallRecordingProxy::new(broker.clone()));
+        let mut inv = make_invocation(
+            AST_GREP_TOOL_ID,
+            json!({ "pat": "probe($X)", "path": "src" }),
+            1,
+        );
+        inv.granted_capabilities.clone_from(&ext_grants);
+        let out = tool.execute(inv, make_ctx(recorder.clone())).await.unwrap();
+        assert!(!out.is_error);
+        assert_eq!(out.details_json["match_count"], 2);
+        let matched_paths: Vec<&str> = out.details_json["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(matched_paths, vec!["src/nested/deep.rs", "src/top.rs"]);
+        assert!(
+            recorder.globs.lock().unwrap().is_empty(),
+            "fs_glob must never be called when allowed_extensions is non-empty"
+        );
+        assert!(
+            !recorder.lists.lock().unwrap().is_empty(),
+            "fs_list must authorize directory traversal on fallback"
+        );
+        assert!(
+            recorder.stats.lock().unwrap().iter().all(|path| {
+                Path::new(path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+            }),
+            "fs_stat must not probe disallowed extensions or directories"
+        );
+        assert!(
+            recorder.reads.lock().unwrap().iter().all(|path| {
+                Path::new(path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+            }),
+            "fs_read must not read disallowed extensions"
+        );
+    }
+
+    // 2. Non-recursive shallow list grant (`allow_subdirectories: false`): MUST match direct
+    //    children of `src` without calling `fs_glob`, without listing `src/nested`, and without
+    //    reading `src/nested/deep.rs`; explicitly targeting `src/nested` fails closed.
+    let shallow_grants = vec![CapabilitySpec::FsRead {
+        root_handle: handle.clone(),
+        subpath: Some(RelativeResourcePath::parse("src").unwrap()),
+        constraints: FsConstraints {
+            max_read_bytes: Some(MAX_AST_FILE_BYTES as u64),
+            allow_list_dir: true,
+            allow_subdirectories: false,
+            allowed_extensions: vec![".rs".to_owned()],
+        },
+    }];
+
+    for tool in &tools {
+        let recorder = Arc::new(CallRecordingProxy::new(broker.clone()));
+        let mut inv = make_invocation(
+            AST_GREP_TOOL_ID,
+            json!({ "pat": "probe($X)", "path": "src" }),
+            1,
+        );
+        inv.granted_capabilities.clone_from(&shallow_grants);
+        let out = tool.execute(inv, make_ctx(recorder.clone())).await.unwrap();
+        assert!(!out.is_error);
+        assert_eq!(out.details_json["match_count"], 1);
+        assert_eq!(out.details_json["matches"][0]["path"], "src/top.rs");
+        assert!(recorder.globs.lock().unwrap().is_empty());
+        assert_eq!(recorder.lists.lock().unwrap().as_slice(), &["src"]);
+        assert_eq!(recorder.reads.lock().unwrap().as_slice(), &["src/top.rs"]);
+
+        let mut nested_inv = make_invocation(
+            AST_GREP_TOOL_ID,
+            json!({ "pat": "probe($X)", "path": "src/nested" }),
+            1,
+        );
+        nested_inv.granted_capabilities.clone_from(&shallow_grants);
+        let denied = tool
+            .execute(nested_inv, make_ctx(recorder.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(denied, SdkError::CapabilityDenied(_)));
+    }
+
+    // 3. Unrestricted recursive grant still uses fast brokered `fs_glob` in default brokered mode.
+    let unrestricted_grants = vec![CapabilitySpec::FsRead {
+        root_handle: handle,
+        subpath: Some(RelativeResourcePath::parse("src").unwrap()),
+        constraints: FsConstraints {
+            max_read_bytes: Some(MAX_AST_FILE_BYTES as u64),
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }];
+    let recorder = Arc::new(CallRecordingProxy::new(broker.clone()));
+    let mut unrestricted_inv = make_invocation(
+        AST_GREP_TOOL_ID,
+        json!({ "pat": "probe($X)", "path": "src" }),
+        1,
+    );
+    unrestricted_inv.granted_capabilities = unrestricted_grants;
+    let out = AstGrepTool::new()
+        .execute(unrestricted_inv, make_ctx(recorder.clone()))
+        .await
+        .unwrap();
+    assert_eq!(out.details_json["match_count"], 3);
+    assert_eq!(recorder.globs.lock().unwrap().as_slice(), &["src"]);
+
+    drop(tools);
+    drop(safe_dir);
+    drop(broker);
+}
