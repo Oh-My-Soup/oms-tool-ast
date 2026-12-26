@@ -1,0 +1,30 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/tool-ast"
+publisher_id = "oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "native_rpc_stdio"
+trust_class = "confined_native"
+entrypoint = "bin/oms-tool-ast"
+description = "Pure-Rust structural code search (ast_grep) and rewrite (ast_edit) tools with metavariable capture, dry-run diffs, and atomic multi-file rollback"
+
+[[interfaces]]
+slot = "tool"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = ["streaming_progress"]
+
+[[interfaces.capabilities]]
+cap = "fs_read"
+root_handle = "workspace"
+
+[interfaces.capabilities.constraints]
+max_read_bytes = 2097152
+allow_list_dir = true
+allow_subdirectories = true
+
+[[interfaces.capabilities]]
+cap = "fs_write"
+root_handle = "workspace"
+max_write_bytes = 2097152
