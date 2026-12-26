@@ -181,6 +181,12 @@ pub(crate) async fn discover_candidates(
     ctx: &ToolExecutionContext,
     req: &DiscoveryRequest<'_>,
 ) -> Result<DiscoveryOutcome, SdkError> {
+    if invocation.granted_capabilities.is_empty() {
+        return Err(SdkError::CapabilityDenied(
+            "AST filesystem access requires an explicit FsRead capability grant".to_owned(),
+        ));
+    }
+
     let mut by_path: BTreeMap<String, CandidateFile> = BTreeMap::new();
     let mut truncated = false;
     let mut warnings = Vec::new();
