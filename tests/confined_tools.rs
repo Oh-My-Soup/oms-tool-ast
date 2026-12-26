@@ -110,6 +110,24 @@ fn make_invocation(
     arguments_json: serde_json::Value,
     lease_epoch: u64,
 ) -> ToolInvocation {
+    let root_handle = ResourceHandleId::new("workspace").unwrap();
+    let mut granted_capabilities = vec![CapabilitySpec::FsRead {
+        root_handle: root_handle.clone(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: Some(u64::try_from(MAX_AST_FILE_BYTES).unwrap()),
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }];
+    if tool_id == AST_EDIT_TOOL_ID {
+        granted_capabilities.push(CapabilitySpec::FsWrite {
+            root_handle: root_handle.clone(),
+            subpath: None,
+            max_write_bytes: Some(u64::try_from(MAX_AST_FILE_BYTES).unwrap()),
+        });
+    }
     ToolInvocation {
         logical_call_id: LogicalCallId::new(1),
         tool_id: tool_id.to_owned(),
@@ -121,7 +139,7 @@ fn make_invocation(
             module_digest: ArtifactDigest::sha256_of(b"oms-tool-ast"),
             tool_id: tool_id.to_owned(),
             finalized_op_digest: ContentDigest::sha256_of(b"op"),
-            resolved_resource_ids: vec![ResourceHandleId::new("workspace").unwrap()],
+            resolved_resource_ids: vec![root_handle],
             logical_call_id: LogicalCallId::new(1),
             session_id: SessionId::initial(),
             branch_id: BranchId::initial(),
@@ -129,7 +147,7 @@ fn make_invocation(
             policy_epoch: PolicyEpoch::initial(),
             capability_epoch: CapabilityEpoch::initial(),
         }),
-        granted_capabilities: Vec::new(),
+        granted_capabilities,
     }
 }
 
@@ -257,6 +275,40 @@ fn embedded_module_manifest_parses_and_rpc_server_exposes_both_tools() {
     let _server = build_rpc_server();
     assert_eq!(AstGrepTool::new().descriptor().tool_id, AST_GREP_TOOL_ID);
     assert_eq!(AstEditTool::new().descriptor().tool_id, AST_EDIT_TOOL_ID);
+}
+
+#[tokio::test]
+async fn ast_tools_reject_empty_capability_envelopes_before_filesystem_access() {
+    let ws = TempWorkspace::new("empty-grants");
+    ws.write_file("src/lib.rs", "fn demo() { old_call(); }\n");
+    let broker = build_broker(&ws.root, true, 1);
+
+    let mut grep_invocation = make_invocation(
+        AST_GREP_TOOL_ID,
+        json!({"pat": "old_call()", "path": "src/lib.rs"}),
+        1,
+    );
+    grep_invocation.granted_capabilities.clear();
+    let grep_error = AstGrepTool::new()
+        .execute(grep_invocation, make_ctx(broker.clone()))
+        .await
+        .unwrap_err();
+    assert!(matches!(grep_error, SdkError::CapabilityDenied(_)));
+
+    let mut edit_invocation = make_invocation(
+        AST_EDIT_TOOL_ID,
+        json!({
+            "path": "src/lib.rs",
+            "ops": [{"pat": "old_call()", "out": "new_call()"}]
+        }),
+        1,
+    );
+    edit_invocation.granted_capabilities.clear();
+    let edit_error = AstEditTool::new()
+        .execute(edit_invocation, make_ctx(broker))
+        .await
+        .unwrap_err();
+    assert!(matches!(edit_error, SdkError::CapabilityDenied(_)));
 }
 
 #[tokio::test]

@@ -460,7 +460,7 @@ impl Tool for AstEditTool {
 
         // Fail closed upfront when non-dry-run editing lacks any `FsWrite` capability covering a
         // requested scope (`R13`, `B3`, `CS-34`).
-        if !dry_run && !invocation.granted_capabilities.is_empty() {
+        if !dry_run {
             for scope in &scopes {
                 if !has_fs_write_scope_overlap(
                     &invocation.granted_capabilities,
@@ -597,7 +597,6 @@ impl Tool for AstEditTool {
             // Enforce per-file `FsWrite` capability and `max_write_bytes` before staging any write
             // (`R13`, `B3`, `CS-34`).
             if !dry_run
-                && !invocation.granted_capabilities.is_empty()
                 && !authorize_fs_write(
                     &invocation.granted_capabilities,
                     &root_handle,
