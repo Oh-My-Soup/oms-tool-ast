@@ -846,6 +846,29 @@ fn matcher_step_budget_exhaustion_reports_limit_and_aborts_rewrite_fail_closed()
 }
 
 #[test]
+fn a_multi_line_replacement_gets_the_line_ending_of_its_file() {
+    let rule = RewriteRule::compile(
+        "old($ARG)",
+        "first($ARG);\n    second($ARG)",
+        Language::Rust,
+    )
+    .unwrap();
+    let source = "fn run() {\n    old(1);\n}\n";
+    let expected = "fn run() {\n    first(1);\n    second(1);\n}\n";
+    for line_ending in ["\n", "\r\n"] {
+        let report = rewrite_source(
+            "demo.rs",
+            &source.replace('\n', line_ending),
+            Language::Rust,
+            std::slice::from_ref(&rule),
+            RewriteOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.rewritten, expected.replace('\n', line_ending));
+    }
+}
+
+#[test]
 fn unified_diff_omits_phantom_trailing_blank_line_for_newline_terminated_files() {
     let old_lf = "line1\nold();\nline3\n";
     let new_lf = "line1\nnew();\nline3\n";

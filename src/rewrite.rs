@@ -138,8 +138,10 @@ pub fn rewrite_source(
     let mut candidates: Vec<Replacement> = Vec::new();
     let mut candidate_bytes: usize = 0;
     let mut limit_reached = false;
+    let line_ending = main_line_ending(source);
 
     for rule in rules {
+        let template = rule.template.with_line_ending(line_ending);
         let search_cap = options.max_replacements.saturating_add(1);
         let remaining_match_budget = candidate_bytes_cap.saturating_sub(candidate_bytes);
         let found = find_in_tree(
@@ -163,9 +165,7 @@ pub fn rewrite_source(
             limit_reached = true;
         }
         for matched in found.matches {
-            let after = rule
-                .template
-                .render_bounded(&matched.captures, max_output_bytes)?;
+            let after = template.render_bounded(&matched.captures, max_output_bytes)?;
             candidate_bytes = candidate_bytes
                 .checked_add(after.len())
                 .and_then(|acc| acc.checked_add(matched.text.len()))
@@ -238,6 +238,17 @@ pub fn rewrite_source(
         limit_reached,
         warnings: Vec::new(),
     })
+}
+
+/// The line ending that most lines of `source` have.
+fn main_line_ending(source: &str) -> &'static str {
+    let all = source.matches('\n').count();
+    let with_carriage_return = source.matches("\r\n").count();
+    if with_carriage_return > all.saturating_sub(with_carriage_return) {
+        "\r\n"
+    } else {
+        "\n"
+    }
 }
 
 fn apply_non_overlapping_replacements(

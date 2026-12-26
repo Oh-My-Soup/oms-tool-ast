@@ -2,6 +2,7 @@
 //! validation and rendering.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt,
 };
@@ -348,6 +349,28 @@ impl ReplacementTemplate {
     /// Borrow the raw template string.
     pub fn as_str(&self) -> &str {
         &self.raw
+    }
+
+    /// This template with `line_ending` after each line of its own text. Captured text keeps the
+    /// line endings of the file that it comes from.
+    pub(crate) fn with_line_ending(&self, line_ending: &str) -> Cow<'_, Self> {
+        if !self.raw.contains('\n') {
+            return Cow::Borrowed(self);
+        }
+
+        let convert = |text: &str| text.replace("\r\n", "\n").replace('\n', line_ending);
+        let segments = self
+            .segments
+            .iter()
+            .map(|segment| match segment {
+                TemplateSegment::Literal(text) => TemplateSegment::Literal(convert(text)),
+                variable => variable.clone(),
+            })
+            .collect();
+        Cow::Owned(Self {
+            raw: convert(&self.raw),
+            segments,
+        })
     }
 
     /// Render the replacement string using `captures`, enforcing [`MAX_REPLACEMENT_BYTES`] before
