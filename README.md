@@ -18,7 +18,7 @@ Zero C FFI and zero `unsafe`: language-aware tokenization and balanced-delimiter
 ### `ast_edit` (`AstEditTool`)
 - **Metavariable Template Substitution**: Rewrites matched spans by substituting `$NAME` and `$$$NAME` captures into `out` templates (or deleting matches with `out: ""`), rejecting unbound metavariables fail-closed.
 - **`dry_run` Preview Diffs**: Set `dry_run: true` to compute compact unified diffs (`--- a/...`, `+++ b/...`) without modifying any file (and requiring only `FsRead` capability).
-- **Atomic Multi-File Writes with Rollback on Conflict**: Stages and validates every candidate file in memory before mutating disk, rejects ambiguous overlapping edits fail-closed (unless `skip_overlaps: true`), re-verifies each file immediately prior to write to detect concurrent modifications, and rolls back every earlier write in reverse order if any conflict or write error occurs.
+- **Multi-file writes with optimistic rollback**: Stages and validates edits before writing, rejecting overlaps unless `skip_overlaps: true`. On conflict or failure, checks earlier writes in reverse order and restores only files that still contain the tool’s output. Check `rollback_errors` for files that could not be restored. Each broker write is atomic, but the preceding content check is separate.
 
 ## RFC-0001 Security Model
 

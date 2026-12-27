@@ -42,7 +42,11 @@ pub(crate) async fn read_source_via_broker(
         relative_path,
         MAX_AST_FILE_BYTES,
         epochs,
-        strict_missing,
+        if strict_missing {
+            ReadMode::Strict
+        } else {
+            ReadMode::Walk
+        },
     )
     .await?
     {
@@ -70,6 +74,14 @@ enum BrokerBytesRead {
     Skipped(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    Walk,
+    Strict,
+    // Cancellation may itself have triggered cleanup. Still enforce grants and epochs.
+    Rollback,
+}
+
 async fn read_bytes_via_broker(
     granted_capabilities: &[CapabilitySpec],
     ctx: &ToolExecutionContext,
@@ -77,8 +89,9 @@ async fn read_bytes_via_broker(
     relative_path: &RelativeResourcePath,
     max_bytes: usize,
     epochs: FencingEpochs,
-    strict_missing: bool,
+    mode: ReadMode,
 ) -> Result<BrokerBytesRead, SdkError> {
+    let strict_missing = mode != ReadMode::Walk;
     let grant_cap =
         match grant_effective_max_read_bytes(granted_capabilities, root_handle, relative_path) {
             Ok(cap) => cap,
@@ -101,7 +114,7 @@ async fn read_bytes_via_broker(
     let mut reached_eof = false;
 
     for _ in 0..MAX_READ_CHUNKS {
-        if ctx.cancel.is_cancelled() {
+        if mode != ReadMode::Rollback && ctx.cancel.is_cancelled() {
             return Err(SdkError::Cancelled("AST file read cancelled".to_owned()));
         }
         let remaining = effective_max_bytes.saturating_sub(buffer.len());
@@ -229,11 +242,9 @@ pub(crate) enum CommitError {
     },
 }
 
-/// Atomically commit all `staged` writes through [`oms_sdk::HostCapProxy::fs_write`]:
-///
-/// Before writing each file, re-reads it to detect concurrent modifications. On ANY conflict,
-/// cancellation, or write failure, immediately rolls back every previously written file in
-/// reverse order to its exact [`StagedFileWrite::original_bytes`].
+/// Recheck each file before writing. On failure, try to restore earlier files in reverse
+/// order, but only while their contents still match this commit's output. The broker
+/// does not offer an atomic compare-and-write, so both checks are optimistic.
 pub(crate) async fn commit_staged_writes(
     granted_capabilities: &[CapabilitySpec],
     ctx: &ToolExecutionContext,
@@ -241,11 +252,12 @@ pub(crate) async fn commit_staged_writes(
     epochs: FencingEpochs,
     staged: &[StagedFileWrite],
 ) -> Result<(), CommitError> {
-    let mut written: Vec<(&RelativeResourcePath, &[u8])> = Vec::with_capacity(staged.len());
-
-    for file in staged {
+    for (index, file) in staged.iter().enumerate() {
+        let (written, _) = staged.split_at(index);
+        let rollback =
+            || roll_back_written(granted_capabilities, ctx, root_handle, epochs, written);
         if ctx.cancel.is_cancelled() {
-            let rollback_errors = roll_back_written(ctx, root_handle, epochs, &written).await;
+            let rollback_errors = rollback().await;
             let suffix = format_rollback_suffix(written.len(), &rollback_errors);
             return Err(CommitError::Security(SdkError::Cancelled(format!(
                 "ast_edit cancelled during commit{suffix}"
@@ -260,7 +272,7 @@ pub(crate) async fn commit_staged_writes(
                 file.new_bytes.len() as u64,
             )
         {
-            let rollback_errors = roll_back_written(ctx, root_handle, epochs, &written).await;
+            let rollback_errors = rollback().await;
             let suffix = format_rollback_suffix(written.len(), &rollback_errors);
             return Err(CommitError::Security(SdkError::CapabilityDenied(format!(
                 "AST file write of {} bytes to `{}` under root `{root_handle}` denied by granted capabilities{suffix}",
@@ -277,13 +289,13 @@ pub(crate) async fn commit_staged_writes(
             &file.path,
             MAX_AST_FILE_BYTES,
             epochs,
-            true,
+            ReadMode::Strict,
         )
         .await
         {
             Ok(BrokerBytesRead::Bytes(bytes)) => bytes,
             Ok(BrokerBytesRead::Skipped(reason)) => {
-                let rollback_errors = roll_back_written(ctx, root_handle, epochs, &written).await;
+                let rollback_errors = rollback().await;
                 return Err(CommitError::WriteFailure {
                     path: file.path.as_str().to_owned(),
                     reason,
@@ -292,7 +304,7 @@ pub(crate) async fn commit_staged_writes(
                 });
             }
             Err(err) => {
-                let rollback_errors = roll_back_written(ctx, root_handle, epochs, &written).await;
+                let rollback_errors = rollback().await;
                 return Err(map_commit_sdk_error(
                     err,
                     file.path.as_str(),
@@ -303,7 +315,7 @@ pub(crate) async fn commit_staged_writes(
         };
 
         if current_bytes != file.original_bytes {
-            let rollback_errors = roll_back_written(ctx, root_handle, epochs, &written).await;
+            let rollback_errors = rollback().await;
             return Err(CommitError::Conflict {
                 path: file.path.as_str().to_owned(),
                 rolled_back: written.len(),
@@ -325,7 +337,7 @@ pub(crate) async fn commit_staged_writes(
             })
             .await
         {
-            let rollback_errors = roll_back_written(ctx, root_handle, epochs, &written).await;
+            let rollback_errors = rollback().await;
             return Err(map_commit_sdk_error(
                 err,
                 file.path.as_str(),
@@ -333,27 +345,59 @@ pub(crate) async fn commit_staged_writes(
                 rollback_errors,
             ));
         }
-
-        written.push((&file.path, &file.original_bytes));
     }
 
     Ok(())
 }
 
 async fn roll_back_written(
+    granted_capabilities: &[CapabilitySpec],
     ctx: &ToolExecutionContext,
     root_handle: &ResourceHandleId,
     epochs: FencingEpochs,
-    written: &[(&RelativeResourcePath, &[u8])],
+    written: &[StagedFileWrite],
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    for &(path, original_bytes) in written.iter().rev() {
+    for file in written.iter().rev() {
+        let path = &file.path;
+        if !authorize_fs_write(
+            granted_capabilities,
+            root_handle,
+            path,
+            file.original_bytes.len() as u64,
+        ) {
+            errors.push(format!(
+                "restore of `{}` denied by write grant",
+                path.as_str()
+            ));
+            continue;
+        }
+        let reason = match read_bytes_via_broker(
+            granted_capabilities,
+            ctx,
+            root_handle,
+            path,
+            MAX_AST_FILE_BYTES,
+            epochs,
+            ReadMode::Rollback,
+        )
+        .await
+        {
+            Ok(BrokerBytesRead::Bytes(bytes)) if bytes == file.new_bytes => None,
+            Ok(BrokerBytesRead::Bytes(_)) => Some("changed after ast_edit wrote it".to_owned()),
+            Ok(BrokerBytesRead::Skipped(reason)) => Some(reason),
+            Err(err) => Some(err.to_string()),
+        };
+        if let Some(reason) = reason {
+            errors.push(format!("not restoring `{}`: {reason}", path.as_str()));
+            continue;
+        }
         if let Err(err) = ctx
             .host_caps
             .fs_write(HostFsWriteRequest {
                 root_handle: root_handle.clone(),
                 relative_path: path.clone(),
-                content: original_bytes.to_vec(),
+                content: file.original_bytes.clone(),
                 create_parents: false,
                 overwrite: true,
                 lease_epoch: epochs.lease,
