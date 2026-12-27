@@ -312,7 +312,10 @@ async fn walk_and_collect_confined(
         let Some(rel_under_scope) = strip_scope_prefix(scope, &entry.rel_path) else {
             continue;
         };
-        if !req.filter_set.matches(rel_under_scope) {
+        if !req
+            .filter_set
+            .matches_scoped(&entry.rel_path, rel_under_scope)
+        {
             continue;
         }
         let Some(language) = resolve_walked_file_language(&entry.rel_path, req.language_override)

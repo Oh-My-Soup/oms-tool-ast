@@ -1016,6 +1016,49 @@ fn nested_large_braces_exceed_materialized_match_budget_fail_closed() {
 }
 
 #[test]
+fn exclusions_match_wildcard_ancestors_but_directory_rules_spare_files() {
+    let filter = GlobFilterSet::parse(
+        Some("!**/generated;!node_modules/;!**/cache/;!/root/"),
+        Some(&["src/*/vendor".to_owned()]),
+    )
+    .unwrap();
+    for path in [
+        "src/generated/api.rs",
+        "generated/sub/a.rs",
+        "src/lib/vendor/a.rs",
+        "src/node_modules/index.ts",
+        "src/cache/a.rs",
+        "root/a.rs",
+    ] {
+        assert!(!filter.matches(path), "{path}");
+    }
+    for path in [
+        "src/generated.rs",
+        "src/lib/a.rs",
+        "src/node_modules",
+        "src/cache",
+        "src/root/a.rs",
+    ] {
+        assert!(filter.matches(path), "{path}");
+    }
+}
+
+#[test]
+fn exclusions_reject_invalid_ranges_and_excessive_state_counts() {
+    for pattern in ["[z-a]*.rs".to_owned(), "*a".repeat(1700)] {
+        assert!(matches!(
+            GlobFilterSet::parse(None, Some(std::slice::from_ref(&pattern))),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            GlobFilterSet::parse(Some(&format!("!{pattern}")), None),
+            Err(SdkError::InvalidArgument(_))
+        ));
+    }
+    assert!(GlobFilterSet::parse(Some("![a-z]*.rs"), None).is_ok());
+}
+
+#[test]
 fn slash_only_glob_patterns_are_rejected_fail_closed() {
     for invalid_inline in [
         "/", "///", "./", "././", ".//", "!/", "!///", "!./", "*.rs;!/", "*.rs;/",
