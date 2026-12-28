@@ -173,6 +173,9 @@ enum FaultMode {
         target_disk_path: PathBuf,
         mutated_content: String,
     },
+    SaveThenFail {
+        first: PathBuf,
+    },
     FailSecondWrite,
 }
 
@@ -200,6 +203,11 @@ impl HostCapProxy for FaultInjectingProxy {
                 }
                 Ok(res)
             }
+            FaultMode::SaveThenFail { first } if count == 1 => {
+                fs::write(first, "// saved by user\n").unwrap();
+                Err(SdkError::Internal("simulated disk write fault".to_owned()))
+            }
+            FaultMode::SaveThenFail { .. } => self.inner.fs_write(req).await,
             FaultMode::FailSecondWrite => {
                 if count == 1 {
                     return Err(SdkError::Internal("simulated disk write fault".to_owned()));
@@ -614,6 +622,40 @@ async fn ast_edit_tool_rolls_back_earlier_files_on_concurrent_modification_confl
     assert_eq!(ws.read_file("src/b.rs"), concurrent_b);
 
     drop(inner_broker);
+}
+
+#[tokio::test]
+async fn rollback_preserves_user_save_after_first_write() {
+    let ws = TempWorkspace::new("rollback-user-save");
+    ws.write_file("src/a.rs", "old();");
+    ws.write_file("src/b.rs", "old();");
+    let proxy = Arc::new(FaultInjectingProxy {
+        inner: build_broker(&ws.root, true, 1),
+        writes_seen: AtomicUsize::new(0),
+        mode: FaultMode::SaveThenFail {
+            first: ws.root.join("src/a.rs"),
+        },
+    });
+    let invocation = make_invocation(
+        AST_EDIT_TOOL_ID,
+        json!({"path": "src", "ops": [{"pat": "old()", "out": "new()"}]}),
+        1,
+    );
+    let output = AstEditTool::new()
+        .execute(invocation, make_ctx(proxy.clone()))
+        .await
+        .unwrap();
+    assert!(output.is_error);
+    assert_eq!(ws.read_file("src/a.rs"), "// saved by user\n");
+    assert_eq!(ws.read_file("src/b.rs"), "old();");
+    assert_eq!(proxy.writes_seen.load(Ordering::SeqCst), 2);
+    assert_eq!(output.details_json["rolled_back_files"], 0);
+    assert!(
+        output.details_json["rollback_errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("src/a.rs")
+    );
 }
 
 #[tokio::test]
