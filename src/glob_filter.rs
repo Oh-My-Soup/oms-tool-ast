@@ -3,8 +3,11 @@
 use oms_platform_fs_safe::glob_match;
 use oms_sdk::SdkError;
 
-/// Maximum UTF-8 byte length accepted for a single glob pattern (`CS-37`).
-pub const MAX_GLOB_PATTERN_BYTES: usize = 4_096;
+/// Maximum UTF-8 byte length accepted by the tool's NFA-backed glob filter (`CS-37`).
+///
+/// The platform accepts 4,096-byte exact rules through a private fast path, but the public matcher
+/// used here needs one fewer byte to validate the negated probe deterministically.
+pub const MAX_GLOB_PATTERN_BYTES: usize = 4_095;
 
 /// Maximum number of glob / exclusion patterns accepted in one invocation (`CS-37`).
 pub const MAX_GLOB_PATTERNS_COUNT: usize = 64;
@@ -56,7 +59,7 @@ impl GlobFilterSet {
     }
 
     /// Build a single normalized pattern for [`oms_sdk::HostFsGlobRequest::pattern`].
-    pub(crate) fn broker_glob_pattern(&self) -> String {
+    pub(crate) fn broker_glob_pattern(&self, scope_is_root: bool) -> String {
         if self.includes.len() != 1 {
             return "**/*".to_owned();
         }
@@ -67,8 +70,22 @@ impl GlobFilterSet {
         if normalized.is_empty() {
             return "**/*".to_owned();
         }
+        if is_anchored(raw) {
+            // The broker evaluates its pattern relative to `relative_path`. Fetch broadly in a
+            // non-root scope and let `matches_scoped` enforce the workspace-root anchor.
+            return if scope_is_root {
+                normalized.to_owned()
+            } else {
+                "**/*".to_owned()
+            };
+        }
         if !normalized.contains('/') && normalized != "**" {
-            format!("**/{normalized}")
+            let recursive = format!("**/{normalized}");
+            if compiles(&recursive) {
+                return recursive;
+            }
+            // The prefix can push a valid basename over the broker's compile limits.
+            "**/*".to_owned()
         } else {
             normalized.to_owned()
         }
@@ -77,34 +94,62 @@ impl GlobFilterSet {
     /// Returns `true` when `rel_path` matches includes (or includes are empty) and matches no
     /// exclusion pattern.
     pub fn matches(&self, rel_path: &str) -> bool {
+        self.matches_scoped(rel_path, rel_path)
+    }
+
+    /// Match patterns for a discovery scope while preserving workspace-root anchoring.
+    ///
+    /// Unanchored patterns keep their established scope-relative meaning. A leading `/` always
+    /// selects the workspace-root-relative path, regardless of the requested discovery scope.
+    pub(crate) fn matches_scoped(&self, root_rel_path: &str, scope_rel_path: &str) -> bool {
         let included = if self.includes.is_empty() {
             true
         } else {
-            self.includes
-                .iter()
-                .any(|pattern| matches_include(pattern, rel_path))
+            self.includes.iter().any(|pattern| {
+                let rel_path = if is_anchored(pattern) {
+                    root_rel_path
+                } else {
+                    scope_rel_path
+                };
+                matches_include(pattern, rel_path)
+            })
         };
         if !included {
             return false;
         }
-        !self
-            .excludes
-            .iter()
-            .any(|pattern| matches_exclude(pattern, rel_path))
+        !self.excludes.iter().any(|pattern| {
+            let rel_path = if is_anchored(pattern) {
+                root_rel_path
+            } else {
+                scope_rel_path
+            };
+            matches_exclude(pattern, rel_path)
+        })
     }
 
     /// Convert exclusions into [`oms_platform_fs_safe::WalkConfig::exclude_patterns`] format.
     pub(crate) fn walk_exclude_patterns(&self) -> Vec<String> {
         self.excludes
             .iter()
-            .map(|pattern| {
-                let mut trimmed = pattern.as_str();
-                while let Some(rest) = trimmed.strip_prefix("./") {
-                    trimmed = rest;
+            .filter_map(|pattern| {
+                let normalized = normalize_glob(pattern);
+                if normalized.is_empty() {
+                    return None;
                 }
-                trimmed.to_owned()
+                let capacity = normalized
+                    .len()
+                    .saturating_add(usize::from(is_anchored(pattern)))
+                    .saturating_add(usize::from(pattern.ends_with('/')));
+                let mut rule = String::with_capacity(capacity);
+                if is_anchored(pattern) {
+                    rule.push('/');
+                }
+                rule.push_str(normalized);
+                if pattern.ends_with('/') {
+                    rule.push('/');
+                }
+                Some(rule)
             })
-            .filter(|pattern| !pattern.is_empty())
             .collect()
     }
 }
@@ -216,66 +261,23 @@ fn validate_glob(pattern: &str) -> Result<(), SdkError> {
         )));
     }
 
-    let mut chars = pattern.chars().peekable();
-    let mut brace_depth: usize = 0;
-    let mut in_class = false;
-    let mut class_first = false;
-
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            if chars.next().is_none() {
-                return Err(SdkError::InvalidArgument(format!(
-                    "malformed glob pattern `{pattern}`: trailing backslash"
-                )));
-            }
-            continue;
-        }
-        if in_class {
-            if ch == ']' && !class_first {
-                in_class = false;
-            }
-            class_first = false;
-            continue;
-        }
-        match ch {
-            '[' => {
-                in_class = true;
-                class_first = true;
-                if matches!(chars.peek(), Some('!' | '^')) {
-                    let _next = chars.next();
-                }
-            }
-            '{' => {
-                brace_depth = brace_depth.saturating_add(1);
-                if brace_depth > 16 {
-                    return Err(SdkError::InvalidArgument(format!(
-                        "malformed glob pattern `{pattern}`: brace nesting exceeds limit"
-                    )));
-                }
-            }
-            '}' => {
-                let Some(next_depth) = brace_depth.checked_sub(1) else {
-                    return Err(SdkError::InvalidArgument(format!(
-                        "malformed glob pattern `{pattern}`: unmatched `}}`"
-                    )));
-                };
-                brace_depth = next_depth;
-            }
-            _ => {}
-        }
-    }
-
-    if in_class {
+    if !compiles(normalized) {
         return Err(SdkError::InvalidArgument(format!(
-            "malformed glob pattern `{pattern}`: unclosed `[`"
-        )));
-    }
-    if brace_depth != 0 {
-        return Err(SdkError::InvalidArgument(format!(
-            "malformed glob pattern `{pattern}`: unclosed `{{`"
+            "malformed glob pattern `{pattern}` or glob complexity limit exceeded"
         )));
     }
     Ok(())
+}
+
+// The platform exposes only a boolean matcher. On an empty probe a valid pattern
+// or its negation must match; compilation failures return false for both. Fail
+// closed if even the negated probe cannot fit the platform's byte budget.
+fn compiles(pattern: &str) -> bool {
+    glob_match(pattern, "") || glob_match(&format!("!{pattern}"), "")
+}
+
+fn is_anchored(pattern: &str) -> bool {
+    pattern.trim_start_matches("./").starts_with('/')
 }
 
 fn matches_include(pattern: &str, rel_path: &str) -> bool {
@@ -283,7 +285,7 @@ fn matches_include(pattern: &str, rel_path: &str) -> bool {
     if normalized.is_empty() {
         return false;
     }
-    if !normalized.contains('/') {
+    if !is_anchored(pattern) && !normalized.contains('/') {
         let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
         return glob_match(normalized, basename) || glob_match(normalized, rel_path);
     }
@@ -295,15 +297,27 @@ fn matches_exclude(pattern: &str, rel_path: &str) -> bool {
     if normalized.is_empty() {
         return false;
     }
-    if !normalized.contains('/') {
-        return rel_path.split('/').any(|seg| glob_match(normalized, seg));
+    let anchored = is_anchored(pattern);
+    let basename_only = !anchored && !normalized.contains('/');
+    let mut candidate = rel_path;
+    let mut directory = false;
+    loop {
+        let (parent, name) = candidate.rsplit_once('/').unzip();
+        let target = if basename_only {
+            name.unwrap_or(candidate)
+        } else {
+            candidate
+        };
+        if (directory || !pattern.ends_with('/')) && glob_match(normalized, target) {
+            return true;
+        }
+
+        let Some(ancestor) = parent else {
+            return false;
+        };
+        candidate = ancestor;
+        directory = true;
     }
-    if glob_match(normalized, rel_path) {
-        return true;
-    }
-    rel_path
-        .strip_prefix(normalized)
-        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Returns `true` if any path segment is a hidden dot-entry (excluding `"."`).
@@ -311,4 +325,38 @@ pub(crate) fn has_hidden_component(rel_path: &str) -> bool {
     rel_path
         .split('/')
         .any(|seg| seg.starts_with('.') && seg.len() > 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GlobFilterSet, MAX_GLOB_PATTERN_BYTES};
+
+    #[test]
+    fn anchored_patterns_use_the_workspace_root_inside_a_scope() {
+        let excluded = GlobFilterSet::parse(None, Some(&["/src/generated/".to_owned()])).unwrap();
+        assert!(!excluded.matches_scoped("src/generated/api.rs", "generated/api.rs"));
+        assert!(excluded.matches_scoped("src/root/generated/api.rs", "root/generated/api.rs"));
+
+        let included = GlobFilterSet::parse(Some("/src/*.rs"), None).unwrap();
+        assert!(included.matches_scoped("src/lib.rs", "lib.rs"));
+        assert!(!included.matches_scoped("other/lib.rs", "lib.rs"));
+        let root_only = GlobFilterSet::parse(Some("/lib.rs"), None).unwrap();
+        assert!(!root_only.matches_scoped("src/lib.rs", "lib.rs"));
+
+        let scoped = GlobFilterSet::parse(Some("lib/*.rs"), None).unwrap();
+        assert!(scoped.matches_scoped("src/lib/a.rs", "lib/a.rs"));
+
+        assert_eq!(included.broker_glob_pattern(false), "**/*");
+        assert_eq!(included.broker_glob_pattern(true), "src/*.rs");
+        let repeated = GlobFilterSet::parse(None, Some(&["//generated//".to_owned()])).unwrap();
+        assert_eq!(repeated.walk_exclude_patterns(), ["/generated/"]);
+    }
+
+    #[test]
+    fn literal_pattern_limit_matches_the_public_nfa_filter() {
+        let accepted = "a".repeat(MAX_GLOB_PATTERN_BYTES);
+        assert!(GlobFilterSet::parse(Some(&accepted), None).is_ok());
+        let rejected = "a".repeat(MAX_GLOB_PATTERN_BYTES + 1);
+        assert!(GlobFilterSet::parse(Some(&rejected), None).is_err());
+    }
 }

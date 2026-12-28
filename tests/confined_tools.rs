@@ -571,6 +571,99 @@ async fn ast_edit_tool_apply_commits_multi_file_rewrites_atomically() {
 }
 
 #[tokio::test]
+async fn exclusions_protect_generated_files_from_brokered_edits() {
+    let ws = TempWorkspace::new("excluded-edits");
+    ws.write_file("src/generated/api.rs", "old();");
+    ws.write_file("src/lib/vendor/lib.rs", "old();");
+    ws.write_file("src/lib.rs", "old();");
+    let invocation = make_invocation(
+        AST_EDIT_TOOL_ID,
+        json!({
+            "glob": "!**/generated",
+            "exclude": ["src/*/vendor"],
+            "ops": [{"pat": "old()", "out": "new()"}]
+        }),
+        1,
+    );
+    let output = AstEditTool::new()
+        .execute(invocation, make_ctx(build_broker(&ws.root, true, 1)))
+        .await
+        .unwrap();
+    assert!(!output.is_error);
+    assert_eq!(ws.read_file("src/lib.rs"), "new();");
+    assert_eq!(ws.read_file("src/generated/api.rs"), "old();");
+    assert_eq!(ws.read_file("src/lib/vendor/lib.rs"), "old();");
+}
+
+#[tokio::test]
+async fn anchored_exclusions_stay_root_relative_in_non_root_scopes() {
+    let ws = TempWorkspace::new("anchored-excluded-edits");
+    let broker = build_broker(&ws.root, true, 1);
+    let safe_dir = Arc::new(SafeDir::open(&ws.root).unwrap());
+    let handle = ResourceHandleId::new("workspace").unwrap();
+
+    for tool in [
+        AstEditTool::new(),
+        AstEditTool::new().with_direct_confined_root(handle.clone(), Arc::clone(&safe_dir)),
+    ] {
+        ws.write_file("src/generated/api.rs", "old();");
+        ws.write_file("src/lib/vendor/lib.rs", "old();");
+        ws.write_file("src/lib.rs", "old();");
+        ws.write_file("generated/outside.rs", "old();");
+        let invocation = make_invocation(
+            AST_EDIT_TOOL_ID,
+            json!({
+                "path": "src",
+                "exclude": ["/src/generated/", "lib/vendor/"],
+                "ops": [{"pat": "old()", "out": "new()"}]
+            }),
+            1,
+        );
+        let output = tool
+            .execute(invocation, make_ctx(broker.clone()))
+            .await
+            .unwrap();
+        assert!(!output.is_error);
+        assert_eq!(ws.read_file("src/lib.rs"), "new();");
+        assert_eq!(ws.read_file("src/generated/api.rs"), "old();");
+        assert_eq!(ws.read_file("src/lib/vendor/lib.rs"), "old();");
+        assert_eq!(ws.read_file("generated/outside.rs"), "old();");
+    }
+}
+
+#[tokio::test]
+async fn anchored_includes_stay_root_relative_in_non_root_scopes() {
+    let ws = TempWorkspace::new("anchored-included-edits");
+    let broker = build_broker(&ws.root, true, 1);
+    let safe_dir = Arc::new(SafeDir::open(&ws.root).unwrap());
+    let handle = ResourceHandleId::new("workspace").unwrap();
+
+    for tool in [
+        AstEditTool::new(),
+        AstEditTool::new().with_direct_confined_root(handle.clone(), Arc::clone(&safe_dir)),
+    ] {
+        ws.write_file("src/lib.rs", "old();");
+        ws.write_file("src/nested/lib.rs", "old();");
+        let invocation = make_invocation(
+            AST_EDIT_TOOL_ID,
+            json!({
+                "path": "src",
+                "glob": "/src/*.rs",
+                "ops": [{"pat": "old()", "out": "new()"}]
+            }),
+            1,
+        );
+        let output = tool
+            .execute(invocation, make_ctx(broker.clone()))
+            .await
+            .unwrap();
+        assert!(!output.is_error);
+        assert_eq!(ws.read_file("src/lib.rs"), "new();");
+        assert_eq!(ws.read_file("src/nested/lib.rs"), "old();");
+    }
+}
+
+#[tokio::test]
 async fn ast_edit_tool_rolls_back_earlier_files_on_concurrent_modification_conflict() {
     let ws = TempWorkspace::new("edit-rollback-conflict");
     let orig_a = "fn a() { old_fn(1); }\n";

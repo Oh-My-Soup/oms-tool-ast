@@ -360,7 +360,7 @@ async fn discover_single_scope(
                 .fs_glob(HostFsGlobRequest {
                     root_handle: req.root_handle.clone(),
                     relative_path: scope.clone(),
-                    pattern: req.filter_set.broker_glob_pattern(),
+                    pattern: req.filter_set.broker_glob_pattern(scope.is_root()),
                     max_results: BROKER_GLOB_FETCH_CAP,
                     include_hidden: req.include_hidden,
                     lease_epoch: req.epochs.lease,
@@ -386,7 +386,7 @@ async fn discover_single_scope(
                         if !req.include_hidden && has_hidden_component(rel_under_scope) {
                             continue;
                         }
-                        if !req.filter_set.matches(rel_under_scope) {
+                        if !req.filter_set.matches_scoped(rel_str, rel_under_scope) {
                             continue;
                         }
                         let Some(language) =
@@ -561,7 +561,7 @@ async fn discover_via_broker_list_bfs(
             let Some(rel_under_scope) = strip_scope_prefix(scope, &child_str) else {
                 continue;
             };
-            if !req.filter_set.matches(rel_under_scope) {
+            if !req.filter_set.matches_scoped(&child_str, rel_under_scope) {
                 continue;
             }
             let Some(language) = resolve_walked_file_language(&child_str, req.language_override)
